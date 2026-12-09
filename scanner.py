@@ -1,5 +1,6 @@
 """scanner.py - pulls Dhan option chains and builds option-selling strategies."""
 import math
+import os
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -30,6 +31,8 @@ TOP_PER_STRATEGY = 40     # rows kept per strategy per chain
 MARGIN_PCT = {"Index": 0.08, "Stock": 0.15}   # ROUGH margin for naked sells (verify with Dhan)
 CALL_GAP = 4.0            # seconds between API calls (Dhan limit: 1 per 3s)
 RV_DAYS = 30              # realized-volatility window (trading days)
+HIST_DAYS = 740           # calendar days of price history to fetch (~2 years)
+EVENTS_FILE = "events.csv"   # optional: symbol,date,event  (date as YYYY-MM-DD)
 # ----------------------------------------------------------
 
 # standard-normal grid used to simulate expiry prices
@@ -186,6 +189,48 @@ def make_row(u, ctx, strat, legs, pop_fn, defined):
     theta_day = sum(l["side"] * l["theta"] for l in legs) * lot
     vega = sum(l["side"] * l["vega"] for l in legs) * lot
 
+    # historical hit rate: how often did price end inside these breakevens over the same horizon?
+    hit = np.nan
+    closes = ctx.get("closes")
+    if closes is not None and len(closes) > 80:
+        h = max(1, int(round(dte * 252 / 365)))
+        if len(closes) > h + 40:
+            rets = closes[h:] / closes[:-h] - 1
+            below = [b for b in bes if b < S]
+            above = [b for b in bes if b > S]
+            ok_ = np.ones(len(rets), bool)
+            if below:
+                ok_ &= rets > (max(below) / S - 1)
+            if above:
+                ok_ &= rets < (min(above) / S - 1)
+            hit = float(ok_.mean())
+
+    # trend flag: are you selling into a move?
+    short_put = any(l["side"] < 0 and l["typ"] == "PE" for l in legs)
+    short_call = any(l["side"] < 0 and l["typ"] == "CE" for l in legs)
+    flags = []
+    if ctx.get("dma20"):
+        d20, t5 = S / ctx["dma20"] - 1, ctx["ret5"]
+        if short_put and d20 < 0 and t5 < -0.02:
+            flags.append("Falling")
+        if short_call and d20 > 0 and t5 > 0.02:
+            flags.append("Rising")
+
+    # OI wall: is each short strike beyond the biggest open-interest strike on its side?
+    parts = []
+    for l in legs:
+        if l["side"] < 0:
+            if l["typ"] == "PE" and ctx.get("put_wall"):
+                parts.append("P-ok" if l["K"] <= ctx["put_wall"] else "P-exposed")
+            if l["typ"] == "CE" and ctx.get("call_wall"):
+                parts.append("C-ok" if l["K"] >= ctx["call_wall"] else "C-exposed")
+
+    today_s = datetime.now(IST).date().isoformat()
+    ev_txt = ""
+    for d, t in ctx.get("events", []):
+        if today_s <= d <= expiry:
+            ev_txt = f"{t} {d}"
+
     return dict(
         underlying=u["name"], kind=u["kind"], expiry=expiry, dte=round(dte, 1),
         strategy=strat,
@@ -205,13 +250,18 @@ def make_row(u, ctx, strat, legs, pop_fn, defined):
         theta_day=round(theta_day),
         vega_1pt=round(vega),
         iv_rv=(round(atm_iv / rv, 2) if (rv and atm_iv and atm_iv == atm_iv) else np.nan),
+        hist_hit_pct=(round(hit * 100, 1) if hit == hit else np.nan),
+        trend=" / ".join(flags),
+        trend_5d_pct=(round(ctx["ret5"] * 100, 1) if ctx.get("dma20") else np.nan),
+        oi_wall=" ".join(parts),
+        event=ev_txt,
         min_oi=min(l["oi"] for l in legs),
         max_spread_pct=round(max(l["sp"] for l in legs) * 100, 1),
         updated=datetime.now(IST).strftime("%H:%M:%S"),
     )
 
 
-def build_strategies(u, S, df, T, expiry, rv=None):
+def build_strategies(u, S, df, T, expiry, hist=None, events=None):
     P = {r.K: r for r in df[df.typ == "PE"].itertuples()}
     C = {r.K: r for r in df[df.typ == "CE"].itertuples()}
     pk = sorted(k for k in P if k < S)
@@ -220,7 +270,16 @@ def build_strategies(u, S, df, T, expiry, rv=None):
     near = df.iloc[(df.K - S).abs().argsort()[:6]]
     ivs = near.iv[near.iv > 0]
     atm_iv = float(ivs.mean()) if len(ivs) else np.nan
-    ctx = dict(S=S, T=T, expiry=expiry, atm_iv=atm_iv, rv=rv)
+    rv = hist["rv"] if hist else None
+    closes = hist["closes"] if hist else None
+    dma20 = float(np.mean(closes[-20:])) if (closes is not None and len(closes) >= 20) else None
+    ret5 = (S / float(closes[-5]) - 1) if (closes is not None and len(closes) >= 6) else 0.0
+    pe_ = df[(df.typ == "PE") & (df.K < S)]
+    ce_ = df[(df.typ == "CE") & (df.K > S)]
+    put_wall = float(pe_.loc[pe_.oi.idxmax(), "K"]) if (len(pe_) and pe_.oi.max() > 0) else None
+    call_wall = float(ce_.loc[ce_.oi.idxmax(), "K"]) if (len(ce_) and ce_.oi.max() > 0) else None
+    ctx = dict(S=S, T=T, expiry=expiry, atm_iv=atm_iv, rv=rv, closes=closes, dma20=dma20,
+               ret5=ret5, put_wall=put_wall, call_wall=call_wall, events=events or [])
 
     def ok(r):
         return r.bid > 0 and r.iv > 0 and DELTA_MIN <= abs(r.delta) <= DELTA_MAX
@@ -294,6 +353,20 @@ def trim(rows):
     return keep.to_dict("records")
 
 
+def load_events():
+    """Optional events.csv (symbol,date,event) -> {SYMBOL: [(YYYY-MM-DD, text)]}"""
+    out = {}
+    try:
+        if os.path.exists(EVENTS_FILE):
+            e = pd.read_csv(EVENTS_FILE)
+            for r in e.itertuples():
+                txt = str(getattr(r, "event", "Event")).strip()
+                out.setdefault(str(r.symbol).strip().upper(), []).append((str(r.date).strip(), txt))
+    except Exception:
+        pass
+    return out
+
+
 # ---------- background loop ----------
 def run_scanner(client_id, token, store):
     last = [0.0]
@@ -328,28 +401,30 @@ def run_scanner(client_id, token, store):
         stocks = stocks[:STOCK_LIMIT]
     exp_cache, rv_cache, ptr = {}, {}, 0
 
-    def get_rv(u):
-        """Annualised realized volatility from daily closes; cached per day."""
+    def get_hist(u):
+        """Daily closes (~2y) and annualised realized vol; cached per day."""
         today = datetime.now(IST).date().isoformat()
         c = rv_cache.get(u["name"])
         if c and c[0] == today:
             return c[1]
-        rv = None
+        hist = None
         try:
-            frm = (datetime.now(IST) - timedelta(days=70)).date().isoformat()
+            frm = (datetime.now(IST) - timedelta(days=HIST_DAYS)).date().isoformat()
             res = post("/charts/historical", {
                 "securityId": str(u["sid"]), "exchangeSegment": u["seg"],
                 "instrument": "INDEX" if u["kind"] == "Index" else "EQUITY",
                 "expCode": 0, "oi": False, "fromDate": frm, "toDate": today})
             closes = np.array(res["close"], dtype=float)
+            closes = closes[closes > 0]
             if len(closes) >= 15:
                 r = np.diff(np.log(closes))[-RV_DAYS:]
                 rv = float(np.std(r, ddof=1) * math.sqrt(252))
+                hist = dict(closes=closes, rv=rv)
             store.errors.pop(u["name"] + " (history)", None)
         except Exception as e:
             store.errors[u["name"] + " (history)"] = str(e)[:150]
-        rv_cache[u["name"]] = (today, rv)
-        return rv
+        rv_cache[u["name"]] = (today, hist)
+        return hist
 
     def scan_one(u):
         cached = exp_cache.get(u["name"])
@@ -357,7 +432,8 @@ def run_scanner(client_id, token, store):
             res = post("/optionchain/expirylist",
                        {"UnderlyingScrip": u["sid"], "UnderlyingSeg": u["seg"]})
             exp_cache[u["name"]] = cached = (time.time(), res["data"])
-        rv = get_rv(u)
+        hist = get_hist(u)
+        events = load_events().get(u["name"].upper(), [])
         today = datetime.now(IST).date().isoformat()
         exps = [e for e in sorted(cached[1]) if e >= today][:NUM_EXPIRIES]
         for exp in exps:
@@ -368,7 +444,7 @@ def run_scanner(client_id, token, store):
             df = chain_to_df(d)
             end = datetime.strptime(exp, "%Y-%m-%d").replace(hour=15, minute=30, tzinfo=IST)
             T = max((end - datetime.now(IST)).total_seconds(), 60) / (365 * 24 * 3600)
-            store.rows[(u["name"], exp)] = trim(build_strategies(u, S, df, T, exp, rv))
+            store.rows[(u["name"], exp)] = trim(build_strategies(u, S, df, T, exp, hist, events))
         store.errors.pop(u["name"], None)
 
     while True:
