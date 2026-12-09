@@ -1,0 +1,6 @@
+streamlit
+streamlit-autorefresh
+pandas
+numpy
+scipy
+requests
