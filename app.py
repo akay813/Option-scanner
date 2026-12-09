@@ -42,6 +42,13 @@ with st.sidebar:
     defined_only = st.checkbox("Defined-risk only (spreads/condors)", False)
     max_spread = st.slider("Max bid-ask spread % (any leg)", 1, 50, 10)
     min_oi = st.number_input("Min open interest (every leg)", 0, 10_000_000, 1000, 500)
+    st.subheader("Stress-test filters")
+    min_pop_rv = st.slider("Min POP % at realized vol (0 = off)", 0, 99, 0)
+    min_sigma = st.number_input("Min breakeven distance (x expected move)", 0.0, 5.0, 1.0, 0.1)
+    min_ivrv = st.number_input("Min IV / realized-vol ratio (0 = off)", 0.0, 5.0, 0.0, 0.1)
+    min_rr = st.number_input("Min reward : risk (0 = off)", 0.0, 5.0, 0.0, 0.05)
+    pos_ev = st.checkbox("Positive expected value only (needs history data)", False)
+    dte_rng = st.slider("Days to expiry", 0, 60, (0, 60))
     max_rows = st.number_input("Max rows shown", 50, 2000, 300, 50)
 
 # ---------- data ----------
@@ -59,11 +66,40 @@ else:
             & (df.max_spread_pct <= max_spread) & (df.min_oi >= min_oi)]
     if defined_only:
         df = df[df.max_loss.notna()]
+    df = df[(df.dte >= dte_rng[0]) & (df.dte <= dte_rng[1])]
+    if min_sigma > 0:
+        df = df[df.be_sigma >= min_sigma]
+    if min_pop_rv > 0:
+        df = df[df.pop_rv_pct >= min_pop_rv]
+    if min_ivrv > 0:
+        df = df[df.iv_rv >= min_ivrv]
+    if min_rr > 0:
+        df = df[df.reward_risk >= min_rr]
+    if pos_ev:
+        df = df[df.ev_rs > 0]
     df = df.sort_values("ret_pct", ascending=False).head(int(max_rows))
     st.write(f"**{len(df)} strategies match**")
-    st.dataframe(df, use_container_width=True, hide_index=True)
-    st.caption("margin_est is a rough estimate for naked sells - confirm in Dhan before trading. "
-               "stress_5pct_loss = loss if spot moves 5% against you at expiry.")
+    order = ["underlying", "expiry", "dte", "strategy", "legs", "spot", "pop_pct",
+             "pop_rv_pct", "profit_rs", "margin_est", "ret_pct", "ret_per_day",
+             "reward_risk", "ev_rs", "be_sigma", "be_dist_pct", "iv_rv", "max_loss",
+             "stress_5pct_loss", "theta_day", "vega_1pt", "min_oi", "max_spread_pct",
+             "kind", "updated"]
+    st.dataframe(df[[c for c in order if c in df.columns]],
+                 use_container_width=True, hide_index=True)
+    with st.expander("What do the columns mean?"):
+        st.markdown("""
+- **pop_pct**: probability of profit using option-implied volatility.
+- **pop_rv_pct**: same, but using the stock's *realized* volatility (last 30 days). A big gap below pop_pct is a warning.
+- **ret_pct / ret_per_day**: profit as % of estimated margin, total and per day to expiry.
+- **reward_risk**: profit / max loss (spreads, condors) or profit / 5% stress loss (naked).
+- **ev_rs**: expected profit in Rs if prices move with realized volatility. Negative = options are cheap vs how the stock really moves.
+- **be_sigma**: distance of nearest breakeven from spot, in expected-move (1 sigma) units. Above 1.5 is comfortable.
+- **iv_rv**: ATM implied vol / realized vol. Above 1 favours sellers.
+- **theta_day**: Rs earned per day from time decay. **vega_1pt**: Rs change if IV rises 1 point (negative = you lose).
+- **margin_est** is rough for naked sells; confirm in Dhan. **stress_5pct_loss** = loss if spot ends 5% against you.
+""")
+    st.caption("History-based columns (pop_rv_pct, ev_rs, iv_rv) are blank for an underlying until its "
+               "price history loads. If they stay blank, check the Errors box for '(history)' entries.")
 
 if store.errors:
     with st.expander(f"Errors ({len(store.errors)})"):

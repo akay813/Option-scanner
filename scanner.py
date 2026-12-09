@@ -1,7 +1,7 @@
 """scanner.py - pulls Dhan option chains and builds option-selling strategies."""
 import math
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -14,7 +14,7 @@ BASE = "https://api.dhan.co/v2"
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 
 # ---------------- settings you can change ----------------
-INDICES = {                      # name: (security id, segment)  - verify ids in Dhan master file
+INDICES = {                      # name: (security id, segment)
     "NIFTY": (13, "IDX_I"),
     "BANKNIFTY": (25, "IDX_I"),
     "FINNIFTY": (27, "IDX_I"),
@@ -29,7 +29,13 @@ MIN_STORE_POP = 0.85      # don't store anything below this POP
 TOP_PER_STRATEGY = 40     # rows kept per strategy per chain
 MARGIN_PCT = {"Index": 0.08, "Stock": 0.15}   # ROUGH margin for naked sells (verify with Dhan)
 CALL_GAP = 4.0            # seconds between API calls (Dhan limit: 1 per 3s)
+RV_DAYS = 30              # realized-volatility window (trading days)
 # ----------------------------------------------------------
+
+# standard-normal grid used to simulate expiry prices
+_Z = np.linspace(-5, 5, 401)
+_W = norm.pdf(_Z)
+_W = _W / _W.sum()
 
 
 class Store:
@@ -85,6 +91,7 @@ def chain_to_df(data):
             leg = v.get(side)
             if not leg:
                 continue
+            g = leg.get("greeks") or {}
             rows.append(dict(
                 K=K, typ=typ,
                 bid=leg.get("top_bid_price") or 0,
@@ -92,17 +99,20 @@ def chain_to_df(data):
                 iv=(leg.get("implied_volatility") or 0) / 100.0,
                 oi=leg.get("oi") or 0,
                 vol=leg.get("volume") or 0,
-                delta=(leg.get("greeks") or {}).get("delta") or 0,
+                delta=g.get("delta") or 0,
+                theta=g.get("theta") or 0,
+                vega=g.get("vega") or 0,
             ))
     return pd.DataFrame(rows)
 
 
-# ---------- strategy maths ----------
+# ---------- payoff maths ----------
 def leg(typ, K, side, r):
     price = r.bid if side < 0 else r.ask
     sp = (r.ask - r.bid) / r.ask if (r.ask > 0 and r.bid > 0) else 1.0
     return dict(typ=typ, K=K, side=side, price=float(price), iv=float(r.iv),
-                oi=int(r.oi), sp=float(sp))
+                oi=int(r.oi), sp=float(sp),
+                theta=float(getattr(r, "theta", 0)), vega=float(getattr(r, "vega", 0)))
 
 
 def pnl(legs, x):
@@ -113,7 +123,28 @@ def pnl(legs, x):
     return t
 
 
-def make_row(u, expiry, S, T, strat, legs, pop_fn, defined):
+def pnl_vec(legs, xs):
+    t = np.zeros_like(xs)
+    for l in legs:
+        intr = np.maximum(xs - l["K"], 0) if l["typ"] == "CE" else np.maximum(l["K"] - xs, 0)
+        t += l["side"] * (intr - l["price"])
+    return t
+
+
+def breakevens(legs, S):
+    xs = sorted(set([0.0, S * 3] + [l["K"] for l in legs]))
+    ys = [pnl(legs, x) for x in xs]
+    out = []
+    for i in range(len(xs) - 1):
+        y0, y1 = ys[i], ys[i + 1]
+        if (y0 > 0 and y1 <= 0) or (y0 <= 0 and y1 > 0):
+            out.append(xs[i] + (0 - y0) * (xs[i + 1] - xs[i]) / (y1 - y0))
+    return out
+
+
+def make_row(u, ctx, strat, legs, pop_fn, defined):
+    S, T, expiry = ctx["S"], ctx["T"], ctx["expiry"]
+    atm_iv, rv = ctx["atm_iv"], ctx["rv"]
     lot = u["lot"]
     credit = -sum(l["side"] * l["price"] for l in legs)
     if credit <= 0:
@@ -121,36 +152,75 @@ def make_row(u, expiry, S, T, strat, legs, pop_fn, defined):
     pop = pop_fn(credit)
     if pop < MIN_STORE_POP:
         return None
+
     stress = max(0.0, -min(pnl(legs, S * 0.95), pnl(legs, S * 1.05))) * lot
     if defined:
         pts = [0, S * 3] + [l["K"] for l in legs]
         max_loss = max(0.0, -min(pnl(legs, x) for x in pts)) * lot
         margin = max_loss
+        risk_base = max_loss
     else:
         max_loss = np.nan
         margin = MARGIN_PCT[u["kind"]] * S * lot * (1.1 if strat == "Short Strangle" else 1.0)
+        risk_base = stress
     if margin <= 0:
         return None
     profit = credit * lot
+
+    dte = max(T * 365.0, 0.05)
+
+    # breakeven distance in expected-move (1 sigma, ATM IV) units
+    bes = breakevens(legs, S)
+    be_dist = min(abs(b - S) for b in bes) if bes else np.nan
+    exp_move = S * atm_iv * math.sqrt(T) if (atm_iv and atm_iv == atm_iv) else np.nan
+    be_sigma = be_dist / exp_move if (exp_move and exp_move == exp_move and exp_move > 0) else np.nan
+
+    # simulate expiry prices with REALIZED volatility
+    pop_rv = ev = np.nan
+    if rv and rv > 0:
+        xs = S * np.exp(-0.5 * rv * rv * T + rv * math.sqrt(T) * _Z)
+        p = pnl_vec(legs, xs)
+        pop_rv = float(_W[p > 0].sum())
+        ev = float((_W * p).sum()) * lot
+
+    theta_day = sum(l["side"] * l["theta"] for l in legs) * lot
+    vega = sum(l["side"] * l["vega"] for l in legs) * lot
+
     return dict(
-        underlying=u["name"], kind=u["kind"], expiry=expiry, strategy=strat,
+        underlying=u["name"], kind=u["kind"], expiry=expiry, dte=round(dte, 1),
+        strategy=strat,
         legs=" | ".join(f'{"Sell" if l["side"] < 0 else "Buy"} {l["K"]:g}{l["typ"]}' for l in legs),
-        spot=round(S, 2), pop_pct=round(pop * 100, 1),
+        spot=round(S, 2),
+        pop_pct=round(pop * 100, 1),
+        pop_rv_pct=(round(pop_rv * 100, 1) if pop_rv == pop_rv else np.nan),
         profit_rs=round(profit), margin_est=round(margin),
         ret_pct=round(profit / margin * 100, 2),
+        ret_per_day=round(profit / margin * 100 / dte, 3),
         max_loss=(round(max_loss) if defined else np.nan),
         stress_5pct_loss=round(stress),
+        reward_risk=(round(profit / risk_base, 2) if risk_base > 0 else np.nan),
+        ev_rs=(round(ev) if ev == ev else np.nan),
+        be_sigma=(round(be_sigma, 2) if be_sigma == be_sigma else np.nan),
+        be_dist_pct=(round(be_dist / S * 100, 2) if be_dist == be_dist else np.nan),
+        theta_day=round(theta_day),
+        vega_1pt=round(vega),
+        iv_rv=(round(atm_iv / rv, 2) if (rv and atm_iv and atm_iv == atm_iv) else np.nan),
         min_oi=min(l["oi"] for l in legs),
         max_spread_pct=round(max(l["sp"] for l in legs) * 100, 1),
         updated=datetime.now(IST).strftime("%H:%M:%S"),
     )
 
 
-def build_strategies(u, S, df, T, expiry):
+def build_strategies(u, S, df, T, expiry, rv=None):
     P = {r.K: r for r in df[df.typ == "PE"].itertuples()}
     C = {r.K: r for r in df[df.typ == "CE"].itertuples()}
     pk = sorted(k for k in P if k < S)
     ck = sorted(k for k in C if k > S)
+
+    near = df.iloc[(df.K - S).abs().argsort()[:6]]
+    ivs = near.iv[near.iv > 0]
+    atm_iv = float(ivs.mean()) if len(ivs) else np.nan
+    ctx = dict(S=S, T=T, expiry=expiry, atm_iv=atm_iv, rv=rv)
 
     def ok(r):
         return r.bid > 0 and r.iv > 0 and DELTA_MIN <= abs(r.delta) <= DELTA_MAX
@@ -159,11 +229,10 @@ def build_strategies(u, S, df, T, expiry):
     sc = [k for k in ck if ok(C[k])]
     rows, put_spreads, call_spreads = [], [], []
 
-    # naked + vertical spreads
     for k in sp:
         r = P[k]
         short = leg("PE", k, -1, r)
-        rows.append(make_row(u, expiry, S, T, "Short Put", [short],
+        rows.append(make_row(u, ctx, "Short Put", [short],
                              lambda c, k=k, r=r: 1 - p_below(S, k - c, r.iv, T), False))
         i = pk.index(k)
         for w in range(1, MAX_WING + 1):
@@ -174,13 +243,13 @@ def build_strategies(u, S, df, T, expiry):
             if rl.ask <= 0:
                 continue
             legs = [short, leg("PE", kl, +1, rl)]
-            rows.append(make_row(u, expiry, S, T, "Bull Put Spread", legs,
+            rows.append(make_row(u, ctx, "Bull Put Spread", legs,
                                  lambda c, k=k, r=r: 1 - p_below(S, k - c, r.iv, T), True))
             put_spreads.append((legs, k, r.iv))
     for k in sc:
         r = C[k]
         short = leg("CE", k, -1, r)
-        rows.append(make_row(u, expiry, S, T, "Short Call", [short],
+        rows.append(make_row(u, ctx, "Short Call", [short],
                              lambda c, k=k, r=r: p_below(S, k + c, r.iv, T), False))
         i = ck.index(k)
         for w in range(1, MAX_WING + 1):
@@ -191,25 +260,23 @@ def build_strategies(u, S, df, T, expiry):
             if rl.ask <= 0:
                 continue
             legs = [short, leg("CE", kl, +1, rl)]
-            rows.append(make_row(u, expiry, S, T, "Bear Call Spread", legs,
+            rows.append(make_row(u, ctx, "Bear Call Spread", legs,
                                  lambda c, k=k, r=r: p_below(S, k + c, r.iv, T), True))
             call_spreads.append((legs, k, r.iv))
 
-    # short strangles
     for kp in sp:
         for kc in sc:
             rp, rc = P[kp], C[kc]
             legs = [leg("PE", kp, -1, rp), leg("CE", kc, -1, rc)]
             rows.append(make_row(
-                u, expiry, S, T, "Short Strangle", legs,
+                u, ctx, "Short Strangle", legs,
                 lambda c, kp=kp, kc=kc, rp=rp, rc=rc:
                     p_below(S, kc + c, rc.iv, T) - p_below(S, kp - c, rp.iv, T), False))
 
-    # iron condors
     for pl, kp, ivp in put_spreads:
         for cl, kc, ivc in call_spreads:
             rows.append(make_row(
-                u, expiry, S, T, "Iron Condor", pl + cl,
+                u, ctx, "Iron Condor", pl + cl,
                 lambda c, kp=kp, kc=kc, ivp=ivp, ivc=ivc:
                     p_below(S, kc + c, ivc, T) - p_below(S, kp - c, ivp, T), True))
 
@@ -232,6 +299,7 @@ def run_scanner(client_id, token, store):
     last = [0.0]
 
     def post(path, body):
+        r = None
         for _ in range(4):
             wait = CALL_GAP - (time.time() - last[0])
             if wait > 0:
@@ -258,7 +326,30 @@ def run_scanner(client_id, token, store):
     stocks = [u for u in universe if u["kind"] == "Stock"]
     if STOCK_LIMIT:
         stocks = stocks[:STOCK_LIMIT]
-    exp_cache, ptr = {}, 0
+    exp_cache, rv_cache, ptr = {}, {}, 0
+
+    def get_rv(u):
+        """Annualised realized volatility from daily closes; cached per day."""
+        today = datetime.now(IST).date().isoformat()
+        c = rv_cache.get(u["name"])
+        if c and c[0] == today:
+            return c[1]
+        rv = None
+        try:
+            frm = (datetime.now(IST) - timedelta(days=70)).date().isoformat()
+            res = post("/charts/historical", {
+                "securityId": str(u["sid"]), "exchangeSegment": u["seg"],
+                "instrument": "INDEX" if u["kind"] == "Index" else "EQUITY",
+                "expCode": 0, "oi": False, "fromDate": frm, "toDate": today})
+            closes = np.array(res["close"], dtype=float)
+            if len(closes) >= 15:
+                r = np.diff(np.log(closes))[-RV_DAYS:]
+                rv = float(np.std(r, ddof=1) * math.sqrt(252))
+            store.errors.pop(u["name"] + " (history)", None)
+        except Exception as e:
+            store.errors[u["name"] + " (history)"] = str(e)[:150]
+        rv_cache[u["name"]] = (today, rv)
+        return rv
 
     def scan_one(u):
         cached = exp_cache.get(u["name"])
@@ -266,6 +357,7 @@ def run_scanner(client_id, token, store):
             res = post("/optionchain/expirylist",
                        {"UnderlyingScrip": u["sid"], "UnderlyingSeg": u["seg"]})
             exp_cache[u["name"]] = cached = (time.time(), res["data"])
+        rv = get_rv(u)
         today = datetime.now(IST).date().isoformat()
         exps = [e for e in sorted(cached[1]) if e >= today][:NUM_EXPIRIES]
         for exp in exps:
@@ -276,7 +368,7 @@ def run_scanner(client_id, token, store):
             df = chain_to_df(d)
             end = datetime.strptime(exp, "%Y-%m-%d").replace(hour=15, minute=30, tzinfo=IST)
             T = max((end - datetime.now(IST)).total_seconds(), 60) / (365 * 24 * 3600)
-            store.rows[(u["name"], exp)] = trim(build_strategies(u, S, df, T, exp))
+            store.rows[(u["name"], exp)] = trim(build_strategies(u, S, df, T, exp, rv))
         store.errors.pop(u["name"], None)
 
     while True:
