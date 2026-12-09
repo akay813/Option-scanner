@@ -28,7 +28,7 @@ MAX_WING = 3              # spread width in strike steps
 MIN_STORE_POP = 0.85      # don't store anything below this POP
 TOP_PER_STRATEGY = 40     # rows kept per strategy per chain
 MARGIN_PCT = {"Index": 0.08, "Stock": 0.15}   # ROUGH margin for naked sells (verify with Dhan)
-CALL_GAP = 3.2            # seconds between API calls (Dhan limit: 1 per 3s)
+CALL_GAP = 4.0            # seconds between API calls (Dhan limit: 1 per 3s)
 # ----------------------------------------------------------
 
 
@@ -232,16 +232,21 @@ def run_scanner(client_id, token, store):
     last = [0.0]
 
     def post(path, body):
-        wait = CALL_GAP - (time.time() - last[0])
-        if wait > 0:
-            time.sleep(wait)
-        last[0] = time.time()
-        r = requests.post(
-            BASE + path, json=body, timeout=25,
-            headers={"access-token": token, "client-id": client_id,
-                     "Content-Type": "application/json"})
+        for _ in range(4):
+            wait = CALL_GAP - (time.time() - last[0])
+            if wait > 0:
+                time.sleep(wait)
+            last[0] = time.time()
+            r = requests.post(
+                BASE + path, json=body, timeout=25,
+                headers={"access-token": token, "client-id": client_id,
+                         "Content-Type": "application/json"})
+            if r.status_code == 429:      # rate limited: pause and retry
+                time.sleep(8)
+                continue
+            r.raise_for_status()
+            return r.json()
         r.raise_for_status()
-        return r.json()
 
     try:
         universe = build_universe()
