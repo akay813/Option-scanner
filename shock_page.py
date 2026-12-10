@@ -31,6 +31,11 @@ with st.sidebar:
     st.header("Trade filters")
     min_pop = st.slider("Min POP %", 85, 99, 90)
     min_ret = st.number_input("Min return % on margin", 0.0, 100.0, 1.0, 0.5)
+    st.subheader("Capital / margin")
+    max_margin = st.number_input("Max margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
+    min_margin = st.number_input("Min margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
+    only_real = st.checkbox("Only rows with real Dhan margin", False)
+    max_stop_loss = st.number_input("Max loss at stop, Rs (0 = off)", 0, 100_000_000, 0, 500)
     strategies = st.multiselect(
         "Strategies",
         ["Bull Put Spread", "Bear Call Spread", "Iron Condor", "Short Strangle",
@@ -49,6 +54,7 @@ with st.sidebar:
 st.caption(f"Status: {store.status} | Price history loaded: {store.hist_done}/{store.hist_total} | "
            f"Shocked stocks found (>= {scanner.SHOCK_MIN_PCT:g}%): {len(store.candidates)} | "
            f"Last option pull: {store.last_ok.strftime('%H:%M:%S') if store.last_ok else '-'}")
+st.caption(engine.margin_status())
 if store.hist_total and store.hist_done < store.hist_total:
     st.info("First run loads about 2 years of daily prices for every F&O stock (roughly 15-25 minutes). "
             "Shocked stocks and their trades appear as soon as they are found.")
@@ -68,7 +74,15 @@ rows = [r for lst in list(store.rows.values()) for r in lst]
 if not rows:
     st.info("No option data yet for shocked stocks.")
 else:
-    df = pd.DataFrame(rows)
+    df = engine.apply_real_margin(pd.DataFrame(rows))
+    if max_margin > 0:
+        df = df[df.margin_rs <= max_margin]
+    if min_margin > 0:
+        df = df[df.margin_rs >= min_margin]
+    if only_real:
+        df = df[df.margin_src == "Dhan"]
+    if max_stop_loss > 0:
+        df = df[df.stop_loss_rs <= max_stop_loss]
     for c in ("event", "trend", "oi_wall"):
         df[c] = df[c].fillna("")
     df = df[(df.shock_pct.abs() >= min_shock) & (df.shock_days_ago <= max_days)
@@ -92,10 +106,12 @@ else:
     st.write(f"**{len(df)} trades match**")
     order = ["underlying", "shock_pct", "shock_days_ago", "move_today_pct", "iv_vs_base",
              "expiry", "dte", "strategy", "legs", "spot", "pop_pct", "pop_rv_pct", "hist_hit_pct",
-             "profit_rs", "margin_est", "ret_pct", "ret_per_day", "max_loss", "reward_risk",
+             "profit_rs", "margin_rs", "margin_src", "ret_pct", "ret_per_day", "exit_target",
+             "exit_stop", "stop_loss_rs", "stop_spot_dn", "stop_spot_up", "max_loss", "reward_risk",
              "be_sigma", "be_dist_pct", "vega_1pt", "theta_day", "oi_wall", "trend", "event",
              "max_spread_pct", "min_oi", "updated"]
     st.dataframe(df[[c for c in order if c in df.columns]], use_container_width=True, hide_index=True)
+    engine.margin_check_ui(store, df, "m2")
     with st.expander("How to read this"):
         st.markdown("""
 - **iv_vs_base**: today's ATM implied vol / the stock's normal vol before the shock. About 1.3+ means premiums are still inflated and have room to fall.
@@ -104,7 +120,9 @@ else:
 - **be_sigma**: nearest breakeven in expected-move units. Above 1.5 is comfortable.
 - **vega_1pt**: Rs change if IV rises 1 point. Negative means you earn when IV falls, which is the point of this strategy.
 - **oi_wall**: "-ok" means the short strike is beyond the biggest open-interest strike on that side.
-- **margin_est** is exact for spreads and condors (max loss) but only rough for naked trades.
+- **margin_rs / margin_src**: Dhan's real margin when margin_src = Dhan (fetched in the background for rows with POP 90%+), otherwise a rough estimate. ret_pct uses this margin.
+- **Exit plan**: exit_target = buy back at this premium to bank about half the credit. exit_stop = buy back at this premium to cut the loss (2x the credit, capped for spreads). stop_loss_rs = rupee loss if that stop fills. stop_spot_dn / stop_spot_up = approximate underlying price at which the stop premium is reached (model estimate, use it as an alert level).
+- Stops can slip: stock options can gap or have wide spreads, so a real exit may be worse than shown.
 """)
     st.caption("Reminder: a shock can be followed by a second shock (news, regulator, results). "
                "Prefer defined-risk trades and small size.")

@@ -1,6 +1,7 @@
 """scanner.py - pulls Dhan option chains and builds option-selling strategies."""
 import math
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta
@@ -30,8 +31,18 @@ MAX_WING = 3              # spread width in strike steps
 MIN_STORE_POP = 0.85      # don't store anything below this POP
 TOP_PER_STRATEGY = 40     # rows kept per strategy per chain
 MARGIN_PCT = {"Index": 0.08, "Stock": 0.15}   # ROUGH margin for naked sells (verify with Dhan)
+# Hedged spreads/condors still carry exchange exposure margin, so margin is NOT just max loss.
+# One Dhan data point (AXISBANK bear call spread) was about 4% of contract value. Index figure is a guess.
+MARGIN_FLOOR_PCT = {"Index": 0.02, "Stock": 0.04}
 CALL_GAP = 4.0            # seconds between API calls (Dhan limit: 1 per 3s)
 RV_DAYS = 30              # realized-volatility window (trading days)
+STOP_MULT = 2.0           # stop-loss: exit if cost to close reaches this multiple of the credit received
+PROFIT_TARGET = 0.5       # profit target: exit when this fraction of the credit has been earned
+MARGIN_PRODUCT = "MARGIN"  # product used for real-margin checks (MARGIN = overnight/NRML, INTRADAY = lower)
+MARGIN_MIN_POP = 90       # background worker fetches real margin for rows with at least this POP %
+MARGIN_TTL = 3600         # seconds a fetched margin stays valid
+MARGIN_BATCH = 40         # margin lookups per cycle
+MARGIN_PAUSE = 30         # seconds to rest between batches (keeps the option-chain scan fast)
 HIST_DAYS = 740           # calendar days of price history to fetch (~2 years)
 SHOCK_MIN_PCT = 6.0       # post-shock scanner: smallest move (%) that makes a stock a candidate
 MAX_CANDS = 25            # max shocked stocks tracked at once
@@ -44,6 +55,9 @@ _W = norm.pdf(_Z)
 _W = _W / _W.sum()
 
 
+OPT_IDS = {}   # (underlying, expiry 'YYYY-MM-DD', strike, 'CE'/'PE') -> Dhan security id
+
+
 class Store:
     def __init__(self):
         self.rows = {}        # (underlying, expiry) -> list of dict rows
@@ -54,6 +68,7 @@ class Store:
         self.candidates = []   # shocked stocks (post-shock scanner)
         self.hist_done = 0
         self.hist_total = 0
+        self.api = None        # shared Api client (set by engine)
 
 
 # ---------- probability helpers ----------
@@ -74,6 +89,13 @@ def build_universe():
     fo = nse[nse.SEM_INSTRUMENT_NAME.isin(["OPTSTK", "OPTIDX"])].copy()
     fo["under"] = fo.SEM_TRADING_SYMBOL.str.split("-").str[0]
     lots = fo.groupby("under").SEM_LOT_UNITS.first().to_dict()
+
+    try:
+        sub = fo[["under", "SEM_EXPIRY_DATE", "SEM_STRIKE_PRICE", "SEM_OPTION_TYPE", "SEM_SMST_SECURITY_ID"]]
+        for under, ex, k, t, sid in sub.itertuples(index=False):
+            OPT_IDS[(under, str(ex)[:10], round(float(k), 2), str(t).strip())] = str(int(sid))
+    except Exception:
+        pass
 
     eq = nse[(nse.SEM_SEGMENT == "E") & (nse.SEM_INSTRUMENT_NAME == "EQUITY")]
     if "SEM_SERIES" in eq.columns:
@@ -140,6 +162,47 @@ def pnl_vec(legs, xs):
     return t
 
 
+def _ncdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def bs_price(S, K, iv, T, typ):
+    """Black-Scholes (zero rate) option value; used only to locate stop-loss spot levels."""
+    if T <= 0 or iv <= 0 or S <= 0:
+        return max(S - K, 0) if typ == "CE" else max(K - S, 0)
+    d1 = (math.log(S / K) + 0.5 * iv * iv * T) / (iv * math.sqrt(T))
+    d2 = d1 - iv * math.sqrt(T)
+    if typ == "CE":
+        return S * _ncdf(d1) - K * _ncdf(d2)
+    return K * _ncdf(-d2) - S * _ncdf(-d1)
+
+
+def stop_spots(legs, S, T, credit, stop_debit):
+    """Underlying price (down / up) at which the cost to close reaches stop_debit (model estimate)."""
+    def cost(x):
+        return sum(-l["side"] * bs_price(x, l["K"], l["iv"], T, l["typ"]) for l in legs)
+
+    base = cost(S)
+
+    def f(x):
+        return cost(x) - base + credit
+
+    out = {}
+    for name, bound in (("up", S * 1.5), ("dn", S * 0.5)):
+        a, b = S, bound
+        if f(b) < stop_debit:
+            out[name] = np.nan
+            continue
+        for _ in range(25):
+            m = (a + b) / 2
+            if f(m) < stop_debit:
+                a = m
+            else:
+                b = m
+        out[name] = b
+    return out
+
+
 def breakevens(legs, S):
     xs = sorted(set([0.0, S * 3] + [l["K"] for l in legs]))
     ys = [pnl(legs, x) for x in xs]
@@ -166,7 +229,7 @@ def make_row(u, ctx, strat, legs, pop_fn, defined):
     if defined:
         pts = [0, S * 3] + [l["K"] for l in legs]
         max_loss = max(0.0, -min(pnl(legs, x) for x in pts)) * lot
-        margin = max_loss
+        margin = max(max_loss, MARGIN_FLOOR_PCT[u["kind"]] * S * lot)
         risk_base = max_loss
     else:
         max_loss = np.nan
@@ -175,6 +238,18 @@ def make_row(u, ctx, strat, legs, pop_fn, defined):
     if margin <= 0:
         return None
     profit = credit * lot
+
+    # exit plan (per-share premium points)
+    pe_k = [l["K"] for l in legs if l["typ"] == "PE"]
+    ce_k = [l["K"] for l in legs if l["typ"] == "CE"]
+    widths = [max(x) - min(x) for x in (pe_k, ce_k) if len(x) == 2]
+    target_debit = credit * (1 - PROFIT_TARGET)
+    stop_debit = STOP_MULT * credit
+    if defined and widths:
+        stop_debit = min(stop_debit, 0.75 * max(widths))
+    if stop_debit <= credit * 1.2:
+        stop_debit = np.nan
+    stop_loss = (stop_debit - credit) * lot if stop_debit == stop_debit else np.nan
 
     dte = max(T * 365.0, 0.05)
 
@@ -241,7 +316,7 @@ def make_row(u, ctx, strat, legs, pop_fn, defined):
         underlying=u["name"], kind=u["kind"], expiry=expiry, dte=round(dte, 1),
         strategy=strat,
         legs=" | ".join(f'{"Sell" if l["side"] < 0 else "Buy"} {l["K"]:g}{l["typ"]}' for l in legs),
-        spot=round(S, 2),
+        spot=round(S, 2), lot=lot,
         pop_pct=round(pop * 100, 1),
         pop_rv_pct=(round(pop_rv * 100, 1) if pop_rv == pop_rv else np.nan),
         profit_rs=round(profit), margin_est=round(margin),
@@ -268,7 +343,11 @@ def make_row(u, ctx, strat, legs, pop_fn, defined):
                     if (ctx["rv_base"] == ctx["rv_base"] and atm_iv == atm_iv and ctx["rv_base"] > 0) else np.nan),
         min_oi=min(l["oi"] for l in legs),
         max_spread_pct=round(max(l["sp"] for l in legs) * 100, 1),
+        exit_target=round(target_debit, 2),
+        exit_stop=(round(stop_debit, 2) if stop_debit == stop_debit else np.nan),
+        stop_loss_rs=(round(stop_loss) if stop_loss == stop_loss else np.nan),
         updated=datetime.now(IST).strftime("%H:%M:%S"),
+        _legs=legs, _S=S, _T=T, _credit=credit,
     )
 
 
@@ -383,7 +462,17 @@ def trim(rows):
     keep = (df.sort_values("ret_pct", ascending=False)
               .groupby(["strategy", "_hi"]).head(TOP_PER_STRATEGY)
               .drop(columns="_hi"))
-    return keep.to_dict("records")
+    out = keep.to_dict("records")
+    for rec in out:
+        legs, S_, T_, credit = rec.pop("_legs"), rec.pop("_S"), rec.pop("_T"), rec.pop("_credit")
+        sd = rec.get("exit_stop")
+        if sd == sd and sd is not None:
+            sp = stop_spots(legs, S_, T_, credit, float(sd))
+        else:
+            sp = {"dn": np.nan, "up": np.nan}
+        rec["stop_spot_dn"] = round(sp["dn"], 2) if sp["dn"] == sp["dn"] else np.nan
+        rec["stop_spot_up"] = round(sp["up"], 2) if sp["up"] == sp["up"] else np.nan
+    return out
 
 
 def load_events():
@@ -407,11 +496,12 @@ class Api:
         self.lock = threading.Lock()
         self.last = 0.0
 
-    def post(self, path, body):
+    def post(self, path, body, gap=None):
+        gap = CALL_GAP if gap is None else gap
         r = None
         for _ in range(4):
             with self.lock:
-                wait = CALL_GAP - (time.time() - self.last)
+                wait = gap - (time.time() - self.last)
                 if wait > 0:
                     time.sleep(wait)
                 self.last = time.time()
@@ -474,6 +564,78 @@ def scan_underlying(api, u, hist, store, exp_cache, num_exp):
         T = max((end - datetime.now(IST)).total_seconds(), 60) / (365 * 24 * 3600)
         store.rows[(u["name"], exp)] = trim(build_strategies(u, S, df, T, exp, hist, events))
     store.errors.pop(u["name"], None)
+
+
+def real_margin(api, row):
+    """Ask Dhan's multi-order margin calculator for the real margin of one table row."""
+    legs = re.findall(r"(Sell|Buy) ([\d.]+)(CE|PE)", row["legs"])
+    legs.sort(key=lambda x: 0 if x[0] == "Buy" else 1)      # hedge (buy) legs first
+    qty = int(row.get("lot") or 0)
+    if not legs or qty <= 0:
+        return None, "missing lot size"
+    lst = []
+    for side, k, typ in legs:
+        sid = OPT_IDS.get((row["underlying"], row["expiry"], round(float(k), 2), typ))
+        if not sid:
+            return None, "contract id not found"
+        lst.append({"exchangeSegment": "NSE_FNO",
+                    "transactionType": "BUY" if side == "Buy" else "SELL",
+                    "quantity": qty, "productType": MARGIN_PRODUCT, "securityId": sid})
+    res = api.post("/margincalculator/multi",
+                   {"includePosition": False, "scripList": lst}, gap=1.5)
+    d = res.get("data", res) if isinstance(res, dict) else {}
+    total = float(d.get("total_margin") or 0)
+    hedge = float(d.get("hedge_benefit") or 0)
+    if total <= 0:
+        return None, "no margin returned"
+    return dict(real_margin=total, hedge_benefit=hedge), None
+
+
+MARGIN_CACHE = {}    # (underlying, expiry, legs) -> {ts, real, hedge, err}
+MARGIN_STATS = {"fetched": 0, "failed": 0, "queued": 0}
+
+
+def margin_key(r):
+    return (r["underlying"], r["expiry"], r["legs"])
+
+
+def fetch_margin(api, r):
+    try:
+        m, err = real_margin(api, r)
+    except Exception as e:
+        m, err = None, str(e)[:120]
+    rec = dict(ts=time.time(), real=(m["real_margin"] if m else None),
+               hedge=(m["hedge_benefit"] if m else None), err=err)
+    MARGIN_CACHE[margin_key(r)] = rec
+    MARGIN_STATS["fetched" if m else "failed"] += 1
+    return rec
+
+
+def run_margin_worker(api, stores):
+    """Keeps real Dhan margins fresh for the most promising rows."""
+    while True:
+        now = time.time()
+        todo = {}
+        for st_ in stores:
+            for lst in list(st_.rows.values()):
+                for r in lst:
+                    if r.get("pop_pct", 0) < MARGIN_MIN_POP:
+                        continue
+                    bs = r.get("be_sigma")
+                    if bs == bs and bs is not None and bs < 1.0:
+                        continue
+                    k = margin_key(r)
+                    c = MARGIN_CACHE.get(k)
+                    if c and now - c["ts"] < (MARGIN_TTL if c.get("real") else MARGIN_TTL * 3):
+                        continue
+                    todo[k] = r
+        MARGIN_STATS["queued"] = len(todo)
+        if not todo:
+            time.sleep(20)
+            continue
+        for r in sorted(todo.values(), key=lambda r: -(r.get("ret_pct") or 0))[:MARGIN_BATCH]:
+            fetch_margin(api, r)
+        time.sleep(MARGIN_PAUSE)
 
 
 # ---------- scanner 1: all-market, rotating ----------

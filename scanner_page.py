@@ -21,6 +21,11 @@ with st.sidebar:
     st.header("Filters")
     min_pop = st.slider("Min POP %", 85, 99, 90)
     min_ret = st.number_input("Min return % on margin", 0.0, 100.0, 1.0, 0.5)
+    st.subheader("Capital / margin")
+    max_margin = st.number_input("Max margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
+    min_margin = st.number_input("Min margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
+    only_real = st.checkbox("Only rows with real Dhan margin", False)
+    max_stop_loss = st.number_input("Max loss at stop, Rs (0 = off)", 0, 100_000_000, 0, 500)
     strategies = st.multiselect(
         "Strategies",
         ["Short Put", "Short Call", "Short Strangle", "Bull Put Spread",
@@ -55,11 +60,20 @@ rows = [r for lst in list(store.rows.values()) for r in lst]
 st.caption(f"Status: {store.status} | Chains loaded: {len(store.rows)} | "
            f"Underlyings in universe: {store.n_universe} | "
            f"Last successful pull: {store.last_ok.strftime('%H:%M:%S') if store.last_ok else '-'}")
+st.caption(engine.margin_status())
 
 if not rows:
     st.info("Waiting for first data... the first scan takes a minute or two.")
 else:
-    df = pd.DataFrame(rows)
+    df = engine.apply_real_margin(pd.DataFrame(rows))
+    if max_margin > 0:
+        df = df[df.margin_rs <= max_margin]
+    if min_margin > 0:
+        df = df[df.margin_rs >= min_margin]
+    if only_real:
+        df = df[df.margin_src == "Dhan"]
+    if max_stop_loss > 0:
+        df = df[df.stop_loss_rs <= max_stop_loss]
     df = df[(df.pop_pct >= min_pop) & (df.ret_pct >= min_ret)
             & df.strategy.isin(strategies) & df.kind.isin(kinds)
             & (df.max_spread_pct <= max_spread) & (df.min_oi >= min_oi)]
@@ -94,13 +108,15 @@ else:
     df = df.sort_values("ret_pct", ascending=False).head(int(max_rows))
     st.write(f"**{len(df)} strategies match**")
     order = ["underlying", "expiry", "dte", "strategy", "legs", "spot", "pop_pct",
-             "pop_rv_pct", "profit_rs", "margin_est", "ret_pct", "ret_per_day",
+             "pop_rv_pct", "profit_rs", "margin_rs", "margin_src", "ret_pct", "ret_per_day",
+             "exit_target", "exit_stop", "stop_loss_rs", "stop_spot_dn", "stop_spot_up",
              "reward_risk", "ev_rs", "be_sigma", "be_dist_pct", "iv_rv", "max_loss",
              "stress_5pct_loss", "theta_day", "vega_1pt", "hist_hit_pct", "trend",
              "trend_5d_pct", "oi_wall", "event", "shock_pct", "shock_days_ago",
              "move_today_pct", "iv_vs_base", "min_oi", "max_spread_pct", "kind", "updated"]
     st.dataframe(df[[c for c in order if c in df.columns]],
                  use_container_width=True, hide_index=True)
+    engine.margin_check_ui(store, df, "m1")
     with st.expander("What do the columns mean?"):
         st.markdown("""
 - **pop_pct**: probability of profit using option-implied volatility.
@@ -116,7 +132,9 @@ else:
 - **oi_wall**: "-ok" = short strike sits beyond the biggest open-interest strike; "-exposed" = it doesn't.
 - **event**: results/other event dates from your optional events.csv that fall before expiry.
 - **shock_pct / shock_days_ago**: biggest 1-day move in the last 10 sessions and how many sessions ago. **move_today_pct**: today's move so far. **iv_vs_base**: today's ATM IV / the stock's normal vol before the shock (above 1.3 = premiums still inflated).
-- **margin_est** is rough for naked sells; confirm in Dhan. **stress_5pct_loss** = loss if spot ends 5% against you.
+- **margin_rs / margin_src**: Dhan's real margin when margin_src = Dhan (fetched in the background for rows with POP 90%+), otherwise a rough estimate. ret_pct uses this margin.
+- **Exit plan**: exit_target = buy back at this premium to bank about half the credit. exit_stop = buy back at this premium to cut the loss (2x the credit, capped for spreads). stop_loss_rs = rupee loss if that stop fills. stop_spot_dn / stop_spot_up = approximate underlying price at which the stop premium is reached (model estimate, use it as an alert level).
+- Stops can slip: stock options can gap or have wide spreads, so a real exit may be worse than shown.
 """)
     st.caption("History-based columns (pop_rv_pct, ev_rs, iv_rv) are blank for an underlying until its "
                "price history loads. If they stay blank, check the Errors box for '(history)' entries.")
