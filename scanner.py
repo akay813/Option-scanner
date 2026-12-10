@@ -1,6 +1,7 @@
 """scanner.py - pulls Dhan option chains and builds option-selling strategies."""
 import math
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -32,6 +33,8 @@ MARGIN_PCT = {"Index": 0.08, "Stock": 0.15}   # ROUGH margin for naked sells (ve
 CALL_GAP = 4.0            # seconds between API calls (Dhan limit: 1 per 3s)
 RV_DAYS = 30              # realized-volatility window (trading days)
 HIST_DAYS = 740           # calendar days of price history to fetch (~2 years)
+SHOCK_MIN_PCT = 6.0       # post-shock scanner: smallest move (%) that makes a stock a candidate
+MAX_CANDS = 25            # max shocked stocks tracked at once
 EVENTS_FILE = "events.csv"   # optional: symbol,date,event  (date as YYYY-MM-DD)
 # ----------------------------------------------------------
 
@@ -48,6 +51,9 @@ class Store:
         self.status = "starting"
         self.last_ok = None
         self.n_universe = 0
+        self.candidates = []   # shocked stocks (post-shock scanner)
+        self.hist_done = 0
+        self.hist_total = 0
 
 
 # ---------- probability helpers ----------
@@ -255,10 +261,31 @@ def make_row(u, ctx, strat, legs, pop_fn, defined):
         trend_5d_pct=(round(ctx["ret5"] * 100, 1) if ctx.get("dma20") else np.nan),
         oi_wall=" ".join(parts),
         event=ev_txt,
+        shock_pct=(round(ctx["shock_pct"], 1) if ctx["shock_pct"] == ctx["shock_pct"] else np.nan),
+        shock_days_ago=ctx["shock_days"],
+        move_today_pct=(round(ctx["move_today"], 1) if ctx["move_today"] == ctx["move_today"] else np.nan),
+        iv_vs_base=(round(atm_iv / ctx["rv_base"], 2)
+                    if (ctx["rv_base"] == ctx["rv_base"] and atm_iv == atm_iv and ctx["rv_base"] > 0) else np.nan),
         min_oi=min(l["oi"] for l in legs),
         max_spread_pct=round(max(l["sp"] for l in legs) * 100, 1),
         updated=datetime.now(IST).strftime("%H:%M:%S"),
     )
+
+
+def shock_metrics(closes):
+    """Biggest 1-3 day move in the last 10 sessions, how long ago it ended, and the pre-shock vol."""
+    if closes is None or len(closes) < 75:
+        return None
+    lr = np.diff(np.log(closes))
+    last = lr[-10:]
+    best, ago = 0.0, 1
+    for w in (1, 2, 3):
+        sums = np.convolve(last, np.ones(w), "valid")
+        j = int(np.argmax(np.abs(sums)))
+        if abs(sums[j]) > abs(best):
+            best, ago = float(sums[j]), 11 - j - w
+    rv_base = float(np.std(lr[-70:-10], ddof=1) * math.sqrt(252))
+    return dict(shock_pct=float(np.expm1(best)) * 100, shock_days=ago, rv_base=rv_base)
 
 
 def build_strategies(u, S, df, T, expiry, hist=None, events=None):
@@ -278,7 +305,13 @@ def build_strategies(u, S, df, T, expiry, hist=None, events=None):
     ce_ = df[(df.typ == "CE") & (df.K > S)]
     put_wall = float(pe_.loc[pe_.oi.idxmax(), "K"]) if (len(pe_) and pe_.oi.max() > 0) else None
     call_wall = float(ce_.loc[ce_.oi.idxmax(), "K"]) if (len(ce_) and ce_.oi.max() > 0) else None
+    shock_pct = shock_days = rv_base = move_today = np.nan
+    m = shock_metrics(closes)
+    if m:
+        shock_pct, shock_days, rv_base = m["shock_pct"], m["shock_days"], m["rv_base"]
+        move_today = (S / float(closes[-1]) - 1) * 100
     ctx = dict(S=S, T=T, expiry=expiry, atm_iv=atm_iv, rv=rv, closes=closes, dma20=dma20,
+               shock_pct=shock_pct, shock_days=shock_days, rv_base=rv_base, move_today=move_today,
                ret5=ret5, put_wall=put_wall, call_wall=call_wall, events=events or [])
 
     def ok(r):
@@ -367,21 +400,25 @@ def load_events():
     return out
 
 
-# ---------- background loop ----------
-def run_scanner(client_id, token, store):
-    last = [0.0]
+# ---------- shared API client: ONE rate limit for every scanner thread ----------
+class Api:
+    def __init__(self, client_id, token):
+        self.client_id, self.token = client_id, token
+        self.lock = threading.Lock()
+        self.last = 0.0
 
-    def post(path, body):
+    def post(self, path, body):
         r = None
         for _ in range(4):
-            wait = CALL_GAP - (time.time() - last[0])
-            if wait > 0:
-                time.sleep(wait)
-            last[0] = time.time()
-            r = requests.post(
-                BASE + path, json=body, timeout=25,
-                headers={"access-token": token, "client-id": client_id,
-                         "Content-Type": "application/json"})
+            with self.lock:
+                wait = CALL_GAP - (time.time() - self.last)
+                if wait > 0:
+                    time.sleep(wait)
+                self.last = time.time()
+                r = requests.post(
+                    BASE + path, json=body, timeout=25,
+                    headers={"access-token": self.token, "client-id": self.client_id,
+                             "Content-Type": "application/json"})
             if r.status_code == 429:      # rate limited: pause and retry
                 time.sleep(8)
                 continue
@@ -389,6 +426,58 @@ def run_scanner(client_id, token, store):
             return r.json()
         r.raise_for_status()
 
+
+HIST_CACHE = {}   # underlying -> (date, {"closes":..., "rv":...} or None), shared by all scanners
+
+
+def get_hist(api, u, errors):
+    """Daily closes (~2y) and annualised realized vol; cached per day."""
+    today = datetime.now(IST).date().isoformat()
+    c = HIST_CACHE.get(u["name"])
+    if c and c[0] == today:
+        return c[1]
+    hist = None
+    try:
+        frm = (datetime.now(IST) - timedelta(days=HIST_DAYS)).date().isoformat()
+        res = api.post("/charts/historical", {
+            "securityId": str(u["sid"]), "exchangeSegment": u["seg"],
+            "instrument": "INDEX" if u["kind"] == "Index" else "EQUITY",
+            "expCode": 0, "oi": False, "fromDate": frm, "toDate": today})
+        closes = np.array(res["close"], dtype=float)
+        closes = closes[closes > 0]
+        if len(closes) >= 15:
+            r = np.diff(np.log(closes))[-RV_DAYS:]
+            hist = dict(closes=closes, rv=float(np.std(r, ddof=1) * math.sqrt(252)))
+        errors.pop(u["name"] + " (history)", None)
+    except Exception as e:
+        errors[u["name"] + " (history)"] = str(e)[:150]
+    HIST_CACHE[u["name"]] = (today, hist)
+    return hist
+
+
+def scan_underlying(api, u, hist, store, exp_cache, num_exp):
+    cached = exp_cache.get(u["name"])
+    if not cached or time.time() - cached[0] > 3600:
+        res = api.post("/optionchain/expirylist",
+                       {"UnderlyingScrip": u["sid"], "UnderlyingSeg": u["seg"]})
+        exp_cache[u["name"]] = cached = (time.time(), res["data"])
+    events = load_events().get(u["name"].upper(), [])
+    today = datetime.now(IST).date().isoformat()
+    exps = [e for e in sorted(cached[1]) if e >= today][:num_exp]
+    for exp in exps:
+        res = api.post("/optionchain", {"UnderlyingScrip": u["sid"],
+                                        "UnderlyingSeg": u["seg"], "Expiry": exp})
+        d = res["data"]
+        S = float(d["last_price"])
+        df = chain_to_df(d)
+        end = datetime.strptime(exp, "%Y-%m-%d").replace(hour=15, minute=30, tzinfo=IST)
+        T = max((end - datetime.now(IST)).total_seconds(), 60) / (365 * 24 * 3600)
+        store.rows[(u["name"], exp)] = trim(build_strategies(u, S, df, T, exp, hist, events))
+    store.errors.pop(u["name"], None)
+
+
+# ---------- scanner 1: all-market, rotating ----------
+def run_scanner(api, store):
     try:
         universe = build_universe()
     except Exception as e:
@@ -399,54 +488,7 @@ def run_scanner(client_id, token, store):
     stocks = [u for u in universe if u["kind"] == "Stock"]
     if STOCK_LIMIT:
         stocks = stocks[:STOCK_LIMIT]
-    exp_cache, rv_cache, ptr = {}, {}, 0
-
-    def get_hist(u):
-        """Daily closes (~2y) and annualised realized vol; cached per day."""
-        today = datetime.now(IST).date().isoformat()
-        c = rv_cache.get(u["name"])
-        if c and c[0] == today:
-            return c[1]
-        hist = None
-        try:
-            frm = (datetime.now(IST) - timedelta(days=HIST_DAYS)).date().isoformat()
-            res = post("/charts/historical", {
-                "securityId": str(u["sid"]), "exchangeSegment": u["seg"],
-                "instrument": "INDEX" if u["kind"] == "Index" else "EQUITY",
-                "expCode": 0, "oi": False, "fromDate": frm, "toDate": today})
-            closes = np.array(res["close"], dtype=float)
-            closes = closes[closes > 0]
-            if len(closes) >= 15:
-                r = np.diff(np.log(closes))[-RV_DAYS:]
-                rv = float(np.std(r, ddof=1) * math.sqrt(252))
-                hist = dict(closes=closes, rv=rv)
-            store.errors.pop(u["name"] + " (history)", None)
-        except Exception as e:
-            store.errors[u["name"] + " (history)"] = str(e)[:150]
-        rv_cache[u["name"]] = (today, hist)
-        return hist
-
-    def scan_one(u):
-        cached = exp_cache.get(u["name"])
-        if not cached or time.time() - cached[0] > 3600:
-            res = post("/optionchain/expirylist",
-                       {"UnderlyingScrip": u["sid"], "UnderlyingSeg": u["seg"]})
-            exp_cache[u["name"]] = cached = (time.time(), res["data"])
-        hist = get_hist(u)
-        events = load_events().get(u["name"].upper(), [])
-        today = datetime.now(IST).date().isoformat()
-        exps = [e for e in sorted(cached[1]) if e >= today][:NUM_EXPIRIES]
-        for exp in exps:
-            res = post("/optionchain", {"UnderlyingScrip": u["sid"],
-                                        "UnderlyingSeg": u["seg"], "Expiry": exp})
-            d = res["data"]
-            S = float(d["last_price"])
-            df = chain_to_df(d)
-            end = datetime.strptime(exp, "%Y-%m-%d").replace(hour=15, minute=30, tzinfo=IST)
-            T = max((end - datetime.now(IST)).total_seconds(), 60) / (365 * 24 * 3600)
-            store.rows[(u["name"], exp)] = trim(build_strategies(u, S, df, T, exp, hist, events))
-        store.errors.pop(u["name"], None)
-
+    exp_cache, ptr = {}, 0
     while True:
         batch = idx + stocks[ptr:ptr + STOCK_BATCH]
         ptr = ptr + STOCK_BATCH
@@ -455,9 +497,71 @@ def run_scanner(client_id, token, store):
         for u in batch:
             store.status = f"scanning {u['name']}"
             try:
-                scan_one(u)
+                hist = get_hist(api, u, store.errors)
+                scan_underlying(api, u, hist, store, exp_cache, NUM_EXPIRIES)
                 store.last_ok = datetime.now(IST)
             except Exception as e:
                 store.errors[u["name"]] = str(e)[:200]
         if not batch:
             time.sleep(10)
+
+
+# ---------- scanner 2: post-shock stocks ----------
+def run_shock_scanner(api, store):
+    try:
+        universe = [u for u in build_universe() if u["kind"] == "Stock"]
+    except Exception as e:
+        store.status = f"Could not load instrument list: {e}"
+        return
+    store.n_universe = len(universe)
+    store.hist_total = len(universe)
+    exp_cache = {}
+
+    def cand_list():
+        out = []
+        for u in universe:
+            c = HIST_CACHE.get(u["name"])
+            if c and c[1] is not None:
+                m = shock_metrics(c[1]["closes"])
+                if m and abs(m["shock_pct"]) >= SHOCK_MIN_PCT:
+                    out.append((u, m, float(c[1]["closes"][-1])))
+        out.sort(key=lambda x: -abs(x[1]["shock_pct"]))
+        return out[:MAX_CANDS]
+
+    def publish():
+        store.candidates = [dict(underlying=u["name"], shock_pct=round(m["shock_pct"], 1),
+                                 shock_days_ago=m["shock_days"], last_close=round(lc, 2),
+                                 normal_vol_pct=round(m["rv_base"] * 100, 1))
+                            for u, m, lc in cand_list()]
+
+    def scan(u):
+        c = HIST_CACHE.get(u["name"])
+        try:
+            scan_underlying(api, u, c[1] if c else None, store, exp_cache, NUM_EXPIRIES)
+            store.last_ok = datetime.now(IST)
+        except Exception as e:
+            store.errors[u["name"]] = str(e)[:200]
+
+    while True:
+        today = datetime.now(IST).date().isoformat()
+        for u in universe:                      # pass 1: price history for every F&O stock
+            c = HIST_CACHE.get(u["name"])
+            if c and c[0] == today:
+                continue
+            store.status = f"loading price history: {u['name']}"
+            get_hist(api, u, store.errors)
+            store.hist_done = sum(1 for v in HIST_CACHE.values() if v[0] == today)
+            publish()
+            if any(x["underlying"] == u["name"] for x in store.candidates):
+                store.status = f"scanning shocked stock {u['name']}"
+                scan(u)
+        store.hist_done = sum(1 for v in HIST_CACHE.values() if v[0] == today)
+        cands = cand_list()                     # pass 2: keep refreshing shocked stocks
+        publish()
+        if not cands:
+            store.status = "no shocked stocks right now"
+            time.sleep(60)
+            continue
+        for u, m, lc in cands:
+            store.status = f"scanning shocked stock {u['name']}"
+            scan(u)
