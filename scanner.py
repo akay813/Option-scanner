@@ -600,7 +600,8 @@ def real_margin(api, row):
             leg_["price"] = px
         lst.append(leg_)
     res = api.post("/margincalculator/multi",
-                   {"includePosition": False, "scripList": lst}, gap=1.5)
+                   {"dhanClientId": str(api.client_id), "includePosition": False,
+                    "includeOrders": False, "scripList": lst}, gap=1.5)
     d = res.get("data", res) if isinstance(res, dict) else {}
     total = float(d.get("total_margin") or 0)
     hedge = float(d.get("hedge_benefit") or 0)
@@ -621,7 +622,7 @@ def fetch_margin(api, r):
     try:
         m, err = real_margin(api, r)
     except Exception as e:
-        m, err = None, str(e)[:120]
+        m, err = None, str(e)[:300]
     rec = dict(ts=time.time(), real=(m["real_margin"] if m else None),
                hedge=(m["hedge_benefit"] if m else None), err=err)
     MARGIN_CACHE[margin_key(r)] = rec
