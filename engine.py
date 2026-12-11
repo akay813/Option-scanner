@@ -72,5 +72,10 @@ def apply_real_margin(df):
 
 def margin_status():
     m = scanner.MARGIN_STATS
-    return (f"Real margins from Dhan: {m['fetched']} fetched, {m['failed']} failed, "
-            f"{m['queued']} waiting")
+    txt = (f"Real margins from Dhan: {m['fetched']} fetched, {m['failed']} failed, "
+           f"{m['queued']} waiting | contract ids loaded: {len(scanner.OPT_IDS)}")
+    if scanner.OPT_ID_ERROR:
+        txt += f" ({scanner.OPT_ID_ERROR})"
+    if m.get("last_error"):
+        txt += f" | last problem: {m['last_error']}"
+    return txt

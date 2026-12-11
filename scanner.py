@@ -33,16 +33,16 @@ TOP_PER_STRATEGY = 40     # rows kept per strategy per chain
 MARGIN_PCT = {"Index": 0.08, "Stock": 0.15}   # ROUGH margin for naked sells (verify with Dhan)
 # Hedged spreads/condors still carry exchange exposure margin, so margin is NOT just max loss.
 # One Dhan data point (AXISBANK bear call spread) was about 4% of contract value. Index figure is a guess.
-MARGIN_FLOOR_PCT = {"Index": 0.02, "Stock": 0.04}
+MARGIN_FLOOR_PCT = {"Index": 0.03, "Stock": 0.04}
 CALL_GAP = 4.0            # seconds between API calls (Dhan limit: 1 per 3s)
 RV_DAYS = 30              # realized-volatility window (trading days)
 STOP_MULT = 2.0           # stop-loss: exit if cost to close reaches this multiple of the credit received
 PROFIT_TARGET = 0.5       # profit target: exit when this fraction of the credit has been earned
 MARGIN_PRODUCT = "MARGIN"  # product used for real-margin checks (MARGIN = overnight/NRML, INTRADAY = lower)
-MARGIN_MIN_POP = 90       # background worker fetches real margin for rows with at least this POP %
+MARGIN_MIN_POP = 85       # background worker fetches real margin for rows with at least this POP %
 MARGIN_TTL = 3600         # seconds a fetched margin stays valid
-MARGIN_BATCH = 40         # margin lookups per cycle
-MARGIN_PAUSE = 30         # seconds to rest between batches (keeps the option-chain scan fast)
+MARGIN_BATCH = 60         # margin lookups per cycle
+MARGIN_PAUSE = 15         # seconds to rest between batches (keeps the option-chain scan fast)
 HIST_DAYS = 740           # calendar days of price history to fetch (~2 years)
 SHOCK_MIN_PCT = 6.0       # post-shock scanner: smallest move (%) that makes a stock a candidate
 MAX_CANDS = 25            # max shocked stocks tracked at once
@@ -55,6 +55,7 @@ _W = norm.pdf(_Z)
 _W = _W / _W.sum()
 
 
+OPT_ID_ERROR = ""   # set if the contract-id table could not be built
 OPT_IDS = {}   # (underlying, expiry 'YYYY-MM-DD', strike, 'CE'/'PE') -> Dhan security id
 
 
@@ -87,15 +88,24 @@ def build_universe():
     m = pd.read_csv(MASTER_URL, low_memory=False)
     nse = m[m.SEM_EXM_EXCH_ID == "NSE"]
     fo = nse[nse.SEM_INSTRUMENT_NAME.isin(["OPTSTK", "OPTIDX"])].copy()
-    fo["under"] = fo.SEM_TRADING_SYMBOL.str.split("-").str[0]
+    fo["under"] = fo.SEM_TRADING_SYMBOL.str.split("-").apply(
+        lambda p: "-".join(p[:-3]) if len(p) >= 4 else p[0])
     lots = fo.groupby("under").SEM_LOT_UNITS.first().to_dict()
 
+    global OPT_ID_ERROR
     try:
-        sub = fo[["under", "SEM_EXPIRY_DATE", "SEM_STRIKE_PRICE", "SEM_OPTION_TYPE", "SEM_SMST_SECURITY_ID"]]
-        for under, ex, k, t, sid in sub.itertuples(index=False):
-            OPT_IDS[(under, str(ex)[:10], round(float(k), 2), str(t).strip())] = str(int(sid))
-    except Exception:
-        pass
+        sub = fo[["under", "SEM_TRADING_SYMBOL", "SEM_EXPIRY_DATE", "SEM_SMST_SECURITY_ID"]].copy()
+        sub["exp"] = pd.to_datetime(sub.SEM_EXPIRY_DATE, errors="coerce").dt.strftime("%Y-%m-%d")
+        parts = sub.SEM_TRADING_SYMBOL.str.split("-")
+        sub["typ"] = parts.str[-1].str.strip()
+        sub["strike"] = pd.to_numeric(parts.str[-2], errors="coerce")
+        for under, exp, k, t, sid in zip(sub.under, sub.exp, sub.strike, sub.typ,
+                                         sub.SEM_SMST_SECURITY_ID):
+            if isinstance(exp, str) and k == k and t in ("CE", "PE"):
+                OPT_IDS[(under, exp, round(float(k), 2), t)] = str(int(sid))
+        OPT_ID_ERROR = "" if OPT_IDS else "no option contracts matched in instrument file"
+    except Exception as e:
+        OPT_ID_ERROR = repr(e)[:150]
 
     eq = nse[(nse.SEM_SEGMENT == "E") & (nse.SEM_INSTRUMENT_NAME == "EQUITY")]
     if "SEM_SERIES" in eq.columns:
@@ -317,6 +327,7 @@ def make_row(u, ctx, strat, legs, pop_fn, defined):
         strategy=strat,
         legs=" | ".join(f'{"Sell" if l["side"] < 0 else "Buy"} {l["K"]:g}{l["typ"]}' for l in legs),
         spot=round(S, 2), lot=lot,
+        prices=",".join(f'{l["price"]:.2f}' for l in legs),
         pop_pct=round(pop * 100, 1),
         pop_rv_pct=(round(pop_rv * 100, 1) if pop_rv == pop_rv else np.nan),
         profit_rs=round(profit), margin_est=round(margin),
@@ -512,9 +523,10 @@ class Api:
             if r.status_code == 429:      # rate limited: pause and retry
                 time.sleep(8)
                 continue
-            r.raise_for_status()
+            if r.status_code >= 400:
+                raise RuntimeError(f"HTTP {r.status_code} {path}: {r.text[:200]}")
             return r.json()
-        r.raise_for_status()
+        raise RuntimeError(f"HTTP 429 {path}: rate limited")
 
 
 HIST_CACHE = {}   # underlying -> (date, {"closes":..., "rv":...} or None), shared by all scanners
@@ -569,30 +581,36 @@ def scan_underlying(api, u, hist, store, exp_cache, num_exp):
 def real_margin(api, row):
     """Ask Dhan's multi-order margin calculator for the real margin of one table row."""
     legs = re.findall(r"(Sell|Buy) ([\d.]+)(CE|PE)", row["legs"])
-    legs.sort(key=lambda x: 0 if x[0] == "Buy" else 1)      # hedge (buy) legs first
+    prices = [p for p in str(row.get("prices", "")).split(",") if p]
+    trip = [(sd, k, t, float(prices[i]) if i < len(prices) else None)
+            for i, (sd, k, t) in enumerate(legs)]
+    trip.sort(key=lambda x: 0 if x[0] == "Buy" else 1)      # hedge (buy) legs first
     qty = int(row.get("lot") or 0)
-    if not legs or qty <= 0:
+    if not trip or qty <= 0:
         return None, "missing lot size"
     lst = []
-    for side, k, typ in legs:
+    for side, k, typ, px in trip:
         sid = OPT_IDS.get((row["underlying"], row["expiry"], round(float(k), 2), typ))
         if not sid:
             return None, "contract id not found"
-        lst.append({"exchangeSegment": "NSE_FNO",
-                    "transactionType": "BUY" if side == "Buy" else "SELL",
-                    "quantity": qty, "productType": MARGIN_PRODUCT, "securityId": sid})
+        leg_ = {"exchangeSegment": "NSE_FNO",
+                "transactionType": "BUY" if side == "Buy" else "SELL",
+                "quantity": qty, "productType": MARGIN_PRODUCT, "securityId": sid}
+        if px is not None:
+            leg_["price"] = px
+        lst.append(leg_)
     res = api.post("/margincalculator/multi",
                    {"includePosition": False, "scripList": lst}, gap=1.5)
     d = res.get("data", res) if isinstance(res, dict) else {}
     total = float(d.get("total_margin") or 0)
     hedge = float(d.get("hedge_benefit") or 0)
     if total <= 0:
-        return None, "no margin returned"
+        return None, "no margin in reply: " + str(res)[:150]
     return dict(real_margin=total, hedge_benefit=hedge), None
 
 
 MARGIN_CACHE = {}    # (underlying, expiry, legs) -> {ts, real, hedge, err}
-MARGIN_STATS = {"fetched": 0, "failed": 0, "queued": 0}
+MARGIN_STATS = {"fetched": 0, "failed": 0, "queued": 0, "last_error": ""}
 
 
 def margin_key(r):
@@ -608,6 +626,8 @@ def fetch_margin(api, r):
                hedge=(m["hedge_benefit"] if m else None), err=err)
     MARGIN_CACHE[margin_key(r)] = rec
     MARGIN_STATS["fetched" if m else "failed"] += 1
+    if not m:
+        MARGIN_STATS["last_error"] = f'{r.get("underlying")} {r.get("legs")}: {err}'
     return rec
 
 
