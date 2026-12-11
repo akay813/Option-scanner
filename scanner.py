@@ -603,8 +603,22 @@ def real_margin(api, row):
                    {"dhanClientId": str(api.client_id), "includePosition": False,
                     "includeOrders": False, "scripList": lst}, gap=1.5)
     d = res.get("data", res) if isinstance(res, dict) else {}
-    total = float(d.get("total_margin") or 0)
-    hedge = float(d.get("hedge_benefit") or 0)
+    if not isinstance(d, dict):
+        d = {}
+    flat = {str(k).lower().replace("_", ""): v for k, v in d.items()}   # accepts totalMargin or total_margin
+
+    def pick(*names):
+        for n in names:
+            v = flat.get(n.lower().replace("_", ""))
+            if v not in (None, ""):
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    pass
+        return 0.0
+
+    total = pick("total_margin", "totalMargin")
+    hedge = pick("hedge_benefit", "hedgeBenefit", "hedge")
     if total <= 0:
         return None, "no margin in reply: " + str(res)[:150]
     return dict(real_margin=total, hedge_benefit=hedge), None
