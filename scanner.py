@@ -39,10 +39,11 @@ RV_DAYS = 30              # realized-volatility window (trading days)
 STOP_MULT = 2.0           # stop-loss: exit if cost to close reaches this multiple of the credit received
 PROFIT_TARGET = 0.5       # profit target: exit when this fraction of the credit has been earned
 MARGIN_PRODUCT = "MARGIN"  # product used for real-margin checks (MARGIN = overnight/NRML, INTRADAY = lower)
-MARGIN_MIN_POP = 85       # background worker fetches real margin for rows with at least this POP %
-MARGIN_TTL = 3600         # seconds a fetched margin stays valid
-MARGIN_BATCH = 60         # margin lookups per cycle
-MARGIN_PAUSE = 15         # seconds to rest between batches (keeps the option-chain scan fast)
+MARGIN_TTL = 3600         # seconds before a fetched margin is refreshed
+MARGIN_RETRY = 600        # seconds before a failed lookup is retried
+MARGIN_BATCH = 200        # rows per round (the queue is rebuilt after each round)
+MARGIN_WORKERS = 5        # parallel margin lookups
+MARGIN_GAP = 0.2          # seconds between margin requests (about 5 per second; Dhan allows more)
 HIST_DAYS = 740           # calendar days of price history to fetch (~2 years)
 SHOCK_MIN_PCT = 6.0       # post-shock scanner: smallest move (%) that makes a stock a candidate
 MAX_CANDS = 25            # max shocked stocks tracked at once
@@ -511,16 +512,16 @@ class Api:
         gap = CALL_GAP if gap is None else gap
         r = None
         for _ in range(4):
-            with self.lock:
+            with self.lock:                      # only the pacing is serialised
                 wait = gap - (time.time() - self.last)
                 if wait > 0:
                     time.sleep(wait)
                 self.last = time.time()
-                r = requests.post(
-                    BASE + path, json=body, timeout=25,
-                    headers={"access-token": self.token, "client-id": self.client_id,
-                             "Content-Type": "application/json"})
-            if r.status_code == 429:      # rate limited: pause and retry
+            r = requests.post(
+                BASE + path, json=body, timeout=25,
+                headers={"access-token": self.token, "client-id": self.client_id,
+                         "Content-Type": "application/json"})
+            if r.status_code == 429:             # rate limited: pause and retry
                 time.sleep(8)
                 continue
             if r.status_code >= 400:
@@ -601,7 +602,7 @@ def real_margin(api, row):
         lst.append(leg_)
     res = api.post("/margincalculator/multi",
                    {"dhanClientId": str(api.client_id), "includePosition": False,
-                    "includeOrders": False, "scripList": lst}, gap=1.5)
+                    "includeOrders": False, "scripList": lst}, gap=MARGIN_GAP)
     d = res.get("data", res) if isinstance(res, dict) else {}
     if not isinstance(d, dict):
         d = {}
@@ -625,7 +626,7 @@ def real_margin(api, row):
 
 
 MARGIN_CACHE = {}    # (underlying, expiry, legs) -> {ts, real, hedge, err}
-MARGIN_STATS = {"fetched": 0, "failed": 0, "queued": 0, "last_error": ""}
+MARGIN_STATS = {"fetched": 0, "failed": 0, "queued": 0, "total": 0, "have": 0, "last_error": ""}
 
 
 def margin_key(r):
@@ -647,30 +648,32 @@ def fetch_margin(api, r):
 
 
 def run_margin_worker(api, stores):
-    """Keeps real Dhan margins fresh for the most promising rows."""
+    """Fetches the REAL Dhan margin for every row in every store (in parallel, paced)."""
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max_workers=MARGIN_WORKERS)
     while True:
         now = time.time()
-        todo = {}
+        allrows, todo = {}, {}
         for st_ in stores:
             for lst in list(st_.rows.values()):
                 for r in lst:
-                    if r.get("pop_pct", 0) < MARGIN_MIN_POP:
-                        continue
-                    bs = r.get("be_sigma")
-                    if bs == bs and bs is not None and bs < 1.0:
-                        continue
                     k = margin_key(r)
+                    allrows[k] = r
                     c = MARGIN_CACHE.get(k)
-                    if c and now - c["ts"] < (MARGIN_TTL if c.get("real") else MARGIN_TTL * 3):
+                    if c and now - c["ts"] < (MARGIN_TTL if c.get("real") else MARGIN_RETRY):
                         continue
                     todo[k] = r
+        MARGIN_STATS["total"] = len(allrows)
+        MARGIN_STATS["have"] = sum(1 for k in allrows if (MARGIN_CACHE.get(k) or {}).get("real"))
         MARGIN_STATS["queued"] = len(todo)
         if not todo:
-            time.sleep(20)
+            time.sleep(10)
             continue
-        for r in sorted(todo.values(), key=lambda r: -(r.get("ret_pct") or 0))[:MARGIN_BATCH]:
-            fetch_margin(api, r)
-        time.sleep(MARGIN_PAUSE)
+        # most promising first: POP 90%+ rows, then by estimated return
+        batch = sorted(todo.values(),
+                       key=lambda r: (0 if r.get("pop_pct", 0) >= 90 else 1, -(r.get("ret_pct") or 0)))
+        batch = batch[:MARGIN_BATCH]
+        list(pool.map(lambda r: fetch_margin(api, r), batch))
 
 
 # ---------- scanner 1: all-market, rotating ----------

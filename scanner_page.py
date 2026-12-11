@@ -24,7 +24,7 @@ with st.sidebar:
     st.subheader("Capital / margin")
     max_margin = st.number_input("Max margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
     min_margin = st.number_input("Min margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
-    only_real = st.checkbox("Only rows with real Dhan margin", False)
+    only_real = st.checkbox("Only rows with real Dhan margin (recommended)", False)
     max_stop_loss = st.number_input("Max loss at stop, Rs (0 = off)", 0, 100_000_000, 0, 500)
     strategies = st.multiselect(
         "Strategies",
@@ -66,12 +66,16 @@ if not rows:
     st.info("Waiting for first data... the first scan takes a minute or two.")
 else:
     df = engine.apply_real_margin(pd.DataFrame(rows))
-    if max_margin > 0:
-        df = df[df.margin_rs <= max_margin]
-    if min_margin > 0:
-        df = df[df.margin_rs >= min_margin]
-    if only_real:
-        df = df[df.margin_src == "Dhan"]
+    if max_margin > 0 or min_margin > 0 or only_real:
+        pending = int((df.margin_src != "Dhan").sum())
+        df = df[df.margin_src == "Dhan"]            # margin filters use REAL Dhan margins only
+        if pending:
+            st.caption(f"{pending} rows are hidden while a margin filter is on: "
+                       "Dhan's real margin hasn't arrived for them yet.")
+        if max_margin > 0:
+            df = df[df.margin_rs <= max_margin]
+        if min_margin > 0:
+            df = df[df.margin_rs >= min_margin]
     if max_stop_loss > 0:
         df = df[df.stop_loss_rs <= max_stop_loss]
     df = df[(df.pop_pct >= min_pop) & (df.ret_pct >= min_ret)
@@ -116,7 +120,6 @@ else:
              "move_today_pct", "iv_vs_base", "min_oi", "max_spread_pct", "kind", "updated"]
     st.dataframe(df[[c for c in order if c in df.columns]],
                  use_container_width=True, hide_index=True)
-    engine.margin_check_ui(store, df, "m1")
     with st.expander("What do the columns mean?"):
         st.markdown("""
 - **pop_pct**: probability of profit using option-implied volatility.

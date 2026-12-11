@@ -19,7 +19,8 @@ def start_all(client_id, token, run_main=True):
     if run_main:
         threading.Thread(target=scanner.run_scanner, args=(api, main_store), daemon=True).start()
     threading.Thread(target=scanner.run_shock_scanner, args=(api, shock_store), daemon=True).start()
-    threading.Thread(target=scanner.run_margin_worker, args=(api, [main_store, shock_store]),
+    margin_api = scanner.Api(client_id, token)      # separate pacing from the option-chain scanners
+    threading.Thread(target=scanner.run_margin_worker, args=(margin_api, [main_store, shock_store]),
                      daemon=True).start()
     return main_store, shock_store
 
@@ -72,8 +73,9 @@ def apply_real_margin(df):
 
 def margin_status():
     m = scanner.MARGIN_STATS
-    txt = (f"Real margins from Dhan: {m['fetched']} fetched, {m['failed']} failed, "
-           f"{m['queued']} waiting | contract ids loaded: {len(scanner.OPT_IDS)}")
+    pct = (100.0 * m["have"] / m["total"]) if m["total"] else 0.0
+    txt = (f"Real margin coverage: {m['have']} of {m['total']} rows ({pct:.0f}%) | "
+           f"{m['queued']} waiting, {m['failed']} failed lookups | contract ids: {len(scanner.OPT_IDS)}")
     if scanner.OPT_ID_ERROR:
         txt += f" ({scanner.OPT_ID_ERROR})"
     if m.get("last_error"):

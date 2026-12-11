@@ -34,7 +34,7 @@ with st.sidebar:
     st.subheader("Capital / margin")
     max_margin = st.number_input("Max margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
     min_margin = st.number_input("Min margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
-    only_real = st.checkbox("Only rows with real Dhan margin", False)
+    only_real = st.checkbox("Only rows with real Dhan margin (recommended)", False)
     max_stop_loss = st.number_input("Max loss at stop, Rs (0 = off)", 0, 100_000_000, 0, 500)
     strategies = st.multiselect(
         "Strategies",
@@ -75,12 +75,16 @@ if not rows:
     st.info("No option data yet for shocked stocks.")
 else:
     df = engine.apply_real_margin(pd.DataFrame(rows))
-    if max_margin > 0:
-        df = df[df.margin_rs <= max_margin]
-    if min_margin > 0:
-        df = df[df.margin_rs >= min_margin]
-    if only_real:
-        df = df[df.margin_src == "Dhan"]
+    if max_margin > 0 or min_margin > 0 or only_real:
+        pending = int((df.margin_src != "Dhan").sum())
+        df = df[df.margin_src == "Dhan"]            # margin filters use REAL Dhan margins only
+        if pending:
+            st.caption(f"{pending} rows are hidden while a margin filter is on: "
+                       "Dhan's real margin hasn't arrived for them yet.")
+        if max_margin > 0:
+            df = df[df.margin_rs <= max_margin]
+        if min_margin > 0:
+            df = df[df.margin_rs >= min_margin]
     if max_stop_loss > 0:
         df = df[df.stop_loss_rs <= max_stop_loss]
     for c in ("event", "trend", "oi_wall"):
@@ -111,7 +115,6 @@ else:
              "be_sigma", "be_dist_pct", "vega_1pt", "theta_day", "oi_wall", "trend", "event",
              "max_spread_pct", "min_oi", "updated"]
     st.dataframe(df[[c for c in order if c in df.columns]], use_container_width=True, hide_index=True)
-    engine.margin_check_ui(store, df, "m2")
     with st.expander("How to read this"):
         st.markdown("""
 - **iv_vs_base**: today's ATM implied vol / the stock's normal vol before the shock. About 1.3+ means premiums are still inflated and have room to fall.
