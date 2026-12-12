@@ -18,9 +18,12 @@ if now.weekday() > 4 or not (9 * 60 + 15 <= now.hour * 60 + now.minute <= 15 * 6
 
 # ---------- sidebar filters ----------
 with st.sidebar:
+    exp_box = st.container()   # expiry picker is filled in once data is available
     st.header("Filters")
     min_pop = st.slider("Min POP %", 85, 99, 90)
     min_ret = st.number_input("Min return % on margin", 0.0, 100.0, 1.0, 0.5)
+    min_ann = st.number_input("Min annualised return % (0 = off)", 0, 100000, 0, 10)
+    sort_by = st.selectbox("Sort by", ["Annualised return", "Return % on margin", "Return per day", "POP"])
     st.subheader("Capital / margin")
     max_margin = st.number_input("Max margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
     min_margin = st.number_input("Min margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
@@ -66,6 +69,14 @@ if not rows:
     st.info("Waiting for first data... the first scan takes a minute or two.")
 else:
     df = engine.apply_real_margin(pd.DataFrame(rows))
+    exp_opts = sorted(df.expiry.unique())
+    exp_lbl = {e: f"{e} ({df.loc[df.expiry == e, 'dte'].iloc[0]:.0f}d)" for e in exp_opts}
+    with exp_box:
+        exp_sel = st.multiselect("Expiries to show", exp_opts, default=exp_opts,
+                                 format_func=lambda e: exp_lbl[e])
+    df = df[df.expiry.isin(exp_sel)]
+    if min_ann > 0:
+        df = df[df.ret_annual_pct >= min_ann]
     if max_margin > 0 or min_margin > 0 or only_real:
         pending = int((df.margin_src != "Dhan").sum())
         df = df[df.margin_src == "Dhan"]            # margin filters use REAL Dhan margins only
@@ -109,10 +120,11 @@ else:
                 & (df.move_today_pct.abs() <= max_today)]
     if min_ivbase > 0:
         df = df[df.iv_vs_base >= min_ivbase]
-    df = df.sort_values("ret_pct", ascending=False).head(int(max_rows))
+    sort_col = {"Annualised return": "ret_annual_pct", "Return % on margin": "ret_pct", "Return per day": "ret_per_day", "POP": "pop_pct"}[sort_by]
+    df = df.sort_values(sort_col, ascending=False).head(int(max_rows))
     st.write(f"**{len(df)} strategies match**")
     order = ["underlying", "expiry", "dte", "strategy", "legs", "spot", "pop_pct",
-             "pop_rv_pct", "profit_rs", "margin_rs", "margin_src", "ret_pct", "ret_per_day",
+             "pop_rv_pct", "profit_rs", "margin_rs", "margin_src", "ret_pct", "ret_annual_pct", "ret_per_day",
              "exit_target", "exit_stop", "stop_loss_rs", "stop_spot_dn", "stop_spot_up",
              "reward_risk", "ev_rs", "be_sigma", "be_dist_pct", "iv_rv", "max_loss",
              "stress_5pct_loss", "theta_day", "vega_1pt", "hist_hit_pct", "trend",
@@ -135,6 +147,7 @@ else:
 - **oi_wall**: "-ok" = short strike sits beyond the biggest open-interest strike; "-exposed" = it doesn't.
 - **event**: results/other event dates from your optional events.csv that fall before expiry.
 - **shock_pct / shock_days_ago**: biggest 1-day move in the last 10 sessions and how many sessions ago. **move_today_pct**: today's move so far. **iv_vs_base**: today's ATM IV / the stock's normal vol before the shock (above 1.3 = premiums still inflated).
+- **ret_annual_pct**: return on margin scaled to a year (ret_pct x 365 / days to expiry, with days floored at 1). Use it to compare trades with different expiries.
 - **margin_rs / margin_src**: Dhan's real margin when margin_src = Dhan (fetched in the background for rows with POP 90%+), otherwise a rough estimate. ret_pct uses this margin.
 - **Exit plan**: exit_target = buy back at this premium to bank about half the credit. exit_stop = buy back at this premium to cut the loss (2x the credit, capped for spreads). stop_loss_rs = rupee loss if that stop fills. stop_spot_dn / stop_spot_up = approximate underlying price at which the stop premium is reached (model estimate, use it as an alert level).
 - Stops can slip: stock options can gap or have wide spreads, so a real exit may be worse than shown.

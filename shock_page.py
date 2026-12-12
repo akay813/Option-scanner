@@ -21,6 +21,7 @@ if now.weekday() > 4 or not (9 * 60 + 15 <= now.hour * 60 + now.minute <= 15 * 6
 
 # ---------- sidebar ----------
 with st.sidebar:
+    exp_box = st.container()   # expiry picker is filled in once data is available
     st.header("Shock filters")
     min_shock = st.number_input("Min shock size %", 0.0, 40.0, 8.0, 1.0)
     direction = st.selectbox("Shock direction", ["Both", "Fell (down)", "Surged (up)"])
@@ -31,6 +32,8 @@ with st.sidebar:
     st.header("Trade filters")
     min_pop = st.slider("Min POP %", 85, 99, 90)
     min_ret = st.number_input("Min return % on margin", 0.0, 100.0, 1.0, 0.5)
+    min_ann = st.number_input("Min annualised return % (0 = off)", 0, 100000, 0, 10)
+    sort_by = st.selectbox("Sort by", ["Annualised return", "Return % on margin", "Return per day", "POP"])
     st.subheader("Capital / margin")
     max_margin = st.number_input("Max margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
     min_margin = st.number_input("Min margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
@@ -75,6 +78,14 @@ if not rows:
     st.info("No option data yet for shocked stocks.")
 else:
     df = engine.apply_real_margin(pd.DataFrame(rows))
+    exp_opts = sorted(df.expiry.unique())
+    exp_lbl = {e: f"{e} ({df.loc[df.expiry == e, 'dte'].iloc[0]:.0f}d)" for e in exp_opts}
+    with exp_box:
+        exp_sel = st.multiselect("Expiries to show", exp_opts, default=exp_opts,
+                                 format_func=lambda e: exp_lbl[e])
+    df = df[df.expiry.isin(exp_sel)]
+    if min_ann > 0:
+        df = df[df.ret_annual_pct >= min_ann]
     if max_margin > 0 or min_margin > 0 or only_real:
         pending = int((df.margin_src != "Dhan").sum())
         df = df[df.margin_src == "Dhan"]            # margin filters use REAL Dhan margins only
@@ -102,7 +113,8 @@ else:
             & (df.max_spread_pct <= max_spread) & (df.min_oi >= min_oi)]
     if hide_events:
         df = df[df.event == ""]
-    df = df.sort_values("ret_pct", ascending=False)
+    sort_col = {"Annualised return": "ret_annual_pct", "Return % on margin": "ret_pct", "Return per day": "ret_per_day", "POP": "pop_pct"}[sort_by]
+    df = df.sort_values(sort_col, ascending=False)
     if view.startswith("Best"):
         df = df.groupby(["underlying", "strategy"]).head(1)
     df = df.head(int(max_rows))
@@ -110,7 +122,7 @@ else:
     st.write(f"**{len(df)} trades match**")
     order = ["underlying", "shock_pct", "shock_days_ago", "move_today_pct", "iv_vs_base",
              "expiry", "dte", "strategy", "legs", "spot", "pop_pct", "pop_rv_pct", "hist_hit_pct",
-             "profit_rs", "margin_rs", "margin_src", "ret_pct", "ret_per_day", "exit_target",
+             "profit_rs", "margin_rs", "margin_src", "ret_pct", "ret_annual_pct", "ret_per_day", "exit_target",
              "exit_stop", "stop_loss_rs", "stop_spot_dn", "stop_spot_up", "max_loss", "reward_risk",
              "be_sigma", "be_dist_pct", "vega_1pt", "theta_day", "oi_wall", "trend", "event",
              "max_spread_pct", "min_oi", "updated"]
@@ -123,6 +135,7 @@ else:
 - **be_sigma**: nearest breakeven in expected-move units. Above 1.5 is comfortable.
 - **vega_1pt**: Rs change if IV rises 1 point. Negative means you earn when IV falls, which is the point of this strategy.
 - **oi_wall**: "-ok" means the short strike is beyond the biggest open-interest strike on that side.
+- **ret_annual_pct**: return on margin scaled to a year (ret_pct x 365 / days to expiry, with days floored at 1). Use it to compare trades with different expiries.
 - **margin_rs / margin_src**: Dhan's real margin when margin_src = Dhan (fetched in the background for rows with POP 90%+), otherwise a rough estimate. ret_pct uses this margin.
 - **Exit plan**: exit_target = buy back at this premium to bank about half the credit. exit_stop = buy back at this premium to cut the loss (2x the credit, capped for spreads). stop_loss_rs = rupee loss if that stop fills. stop_spot_dn / stop_spot_up = approximate underlying price at which the stop premium is reached (model estimate, use it as an alert level).
 - Stops can slip: stock options can gap or have wide spreads, so a real exit may be worse than shown.

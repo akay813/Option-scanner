@@ -57,6 +57,10 @@ _W = _W / _W.sum()
 
 
 OPT_ID_ERROR = ""   # set if the contract-id table could not be built
+OPT_REV = {}   # security id -> (underlying, expiry, strike, 'CE'/'PE')
+UNIVERSE = {}  # underlying name -> universe entry
+POS_STATE = {"bundles": [], "updated": None, "error": "", "n_positions": 0}
+POS_REFRESH = 60   # seconds between position refreshes
 OPT_IDS = {}   # (underlying, expiry 'YYYY-MM-DD', strike, 'CE'/'PE') -> Dhan security id
 
 
@@ -104,6 +108,7 @@ def build_universe():
                                          sub.SEM_SMST_SECURITY_ID):
             if isinstance(exp, str) and k == k and t in ("CE", "PE"):
                 OPT_IDS[(under, exp, round(float(k), 2), t)] = str(int(sid))
+                OPT_REV[str(int(sid))] = (under, exp, round(float(k), 2), t)
         OPT_ID_ERROR = "" if OPT_IDS else "no option contracts matched in instrument file"
     except Exception as e:
         OPT_ID_ERROR = repr(e)[:150]
@@ -121,6 +126,8 @@ def build_universe():
         if s in eq_id:
             universe.append(dict(name=s, sid=int(eq_id[s]), seg="NSE_EQ",
                                  lot=int(lots[s]), kind="Stock"))
+    for u in universe:
+        UNIVERSE[u["name"]] = u
     return universe
 
 
@@ -141,6 +148,7 @@ def chain_to_df(data):
                 iv=(leg.get("implied_volatility") or 0) / 100.0,
                 oi=leg.get("oi") or 0,
                 vol=leg.get("volume") or 0,
+                ltp=leg.get("last_price") or 0,
                 delta=g.get("delta") or 0,
                 theta=g.get("theta") or 0,
                 vega=g.get("vega") or 0,
@@ -530,6 +538,22 @@ class Api:
         raise RuntimeError(f"HTTP 429 {path}: rate limited")
 
 
+def _api_get(self, path, gap=1.0):
+    with self.lock:
+        wait = gap - (time.time() - self.last)
+        if wait > 0:
+            time.sleep(wait)
+        self.last = time.time()
+    r = requests.get(BASE + path, timeout=25,
+                     headers={"access-token": self.token, "client-id": self.client_id,
+                              "Content-Type": "application/json"})
+    if r.status_code >= 400:
+        raise RuntimeError(f"HTTP {r.status_code} {path}: {r.text[:200]}")
+    return r.json()
+
+
+Api.get = _api_get
+
 HIST_CACHE = {}   # underlying -> (date, {"closes":..., "rv":...} or None), shared by all scanners
 
 
@@ -579,6 +603,26 @@ def scan_underlying(api, u, hist, store, exp_cache, num_exp):
     store.errors.pop(u["name"], None)
 
 
+def _margin_from_reply(res):
+    """(total margin, hedge benefit) from Dhan's margin reply; accepts camelCase or snake_case."""
+    d = res.get("data", res) if isinstance(res, dict) else {}
+    if not isinstance(d, dict):
+        d = {}
+    flat = {str(k).lower().replace("_", ""): v for k, v in d.items()}
+
+    def pick(*names):
+        for n in names:
+            v = flat.get(n.lower().replace("_", ""))
+            if v not in (None, ""):
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    pass
+        return 0.0
+
+    return pick("total_margin", "totalMargin"), pick("hedge_benefit", "hedgeBenefit", "hedge")
+
+
 def real_margin(api, row):
     """Ask Dhan's multi-order margin calculator for the real margin of one table row."""
     legs = re.findall(r"(Sell|Buy) ([\d.]+)(CE|PE)", row["legs"])
@@ -603,23 +647,7 @@ def real_margin(api, row):
     res = api.post("/margincalculator/multi",
                    {"dhanClientId": str(api.client_id), "includePosition": False,
                     "includeOrders": False, "scripList": lst}, gap=MARGIN_GAP)
-    d = res.get("data", res) if isinstance(res, dict) else {}
-    if not isinstance(d, dict):
-        d = {}
-    flat = {str(k).lower().replace("_", ""): v for k, v in d.items()}   # accepts totalMargin or total_margin
-
-    def pick(*names):
-        for n in names:
-            v = flat.get(n.lower().replace("_", ""))
-            if v not in (None, ""):
-                try:
-                    return float(v)
-                except (TypeError, ValueError):
-                    pass
-        return 0.0
-
-    total = pick("total_margin", "totalMargin")
-    hedge = pick("hedge_benefit", "hedgeBenefit", "hedge")
+    total, hedge = _margin_from_reply(res)
     if total <= 0:
         return None, "no margin in reply: " + str(res)[:150]
     return dict(real_margin=total, hedge_benefit=hedge), None
@@ -674,6 +702,178 @@ def run_margin_worker(api, stores):
                        key=lambda r: (0 if r.get("pop_pct", 0) >= 90 else 1, -(r.get("ret_pct") or 0)))
         batch = batch[:MARGIN_BATCH]
         list(pool.map(lambda r: fetch_margin(api, r), batch))
+
+
+# ---------- open positions + exit advisor ----------
+def parse_positions(raw):
+    """Open OPTION legs from Dhan's positions reply (futures/equity ignored)."""
+    items = raw.get("data", []) if isinstance(raw, dict) else (raw or [])
+    legs = []
+    for p in items:
+        try:
+            sid = str(int(float(p.get("securityId"))))
+            net = int(float(p.get("netQty") or 0))
+        except (TypeError, ValueError):
+            continue
+        info = OPT_REV.get(sid)
+        if not info or net == 0:
+            continue
+        under, exp, k, typ = info
+        entry = float(p.get("sellAvg") or 0) if net < 0 else float(p.get("buyAvg") or 0)
+        prod = str(p.get("productType") or "MARGIN").upper()
+        if prod in ("CO", "BO"):
+            prod = "INTRADAY"
+        legs.append(dict(sid=sid, under=under, expiry=exp, K=k, typ=typ, qty=abs(net),
+                         side=-1 if net < 0 else 1, entry=entry, product=prod,
+                         seg=str(p.get("exchangeSegment") or "NSE_FNO")))
+    return legs
+
+
+def pnl_q(legs, xs):
+    t = np.zeros_like(xs, dtype=float)
+    for l in legs:
+        intr = np.maximum(xs - l["K"], 0) if l["typ"] == "CE" else np.maximum(l["K"] - xs, 0)
+        t += l["side"] * (intr - l["entry"]) * l["qty"]
+    return t
+
+
+def bundle_margin(margin_api, legs):
+    lst = []
+    for l in sorted(legs, key=lambda x: -x["side"]):            # buy (hedge) legs first
+        lst.append({"exchangeSegment": l["seg"],
+                    "transactionType": "BUY" if l["side"] > 0 else "SELL",
+                    "quantity": l["qty"], "productType": l["product"],
+                    "securityId": l["sid"], "price": l["entry"]})
+    res = margin_api.post("/margincalculator/multi",
+                          {"dhanClientId": str(margin_api.client_id), "includePosition": False,
+                           "includeOrders": False, "scripList": lst}, gap=MARGIN_GAP)
+    total, hedge = _margin_from_reply(res)
+    return total, hedge
+
+
+def analyse_bundle(api, margin_api, under, exp, ls, chain_cache, margin_cache):
+    u = UNIVERSE.get(under)
+    if not u:
+        raise RuntimeError("underlying not in instrument list")
+    now = time.time()
+    c = chain_cache.get((under, exp))
+    if not c or now - c[0] > 45:
+        res = api.post("/optionchain", {"UnderlyingScrip": u["sid"], "UnderlyingSeg": u["seg"],
+                                        "Expiry": exp})
+        d = res["data"]
+        c = (now, float(d["last_price"]), chain_to_df(d))
+        chain_cache[(under, exp)] = c
+    _, S, df = c
+    cm = {(r.K, r.typ): r for r in df.itertuples()}
+
+    credit = cost = 0.0
+    for l in ls:
+        r = cm.get((l["K"], l["typ"]))
+        bid, ask, ltp = (r.bid, r.ask, r.ltp) if r else (0, 0, 0)
+        px = (ask if ask > 0 else ltp) if l["side"] < 0 else (bid if bid > 0 else 0.0)
+        l["now"] = px
+        credit += -l["side"] * l["entry"] * l["qty"]
+        cost += -l["side"] * px * l["qty"]
+    profit_now = credit - cost
+    end = datetime.strptime(exp, "%Y-%m-%d").replace(hour=15, minute=30, tzinfo=IST)
+    days_left = max((end - datetime.now(IST)).total_seconds() / 86400.0, 0.02)
+
+    xs = np.array(sorted(set([0.0, S * 3, S * 20] + [l["K"] for l in ls])))
+    y = pnl_q(ls, xs)
+    defined = abs(y[-1] - y[-2]) < 1e-6 and y[0] >= y[1] - 1e-6
+    max_loss = float(-min(y)) if defined else np.nan
+    stress = float(max(0.0, -min(pnl_q(ls, np.array([S * 0.95]))[0], pnl_q(ls, np.array([S * 1.05]))[0])))
+
+    near = df.iloc[(df.K - S).abs().argsort()[:6]]
+    ivs = near.iv[near.iv > 0]
+    pop_now = np.nan
+    if len(ivs):
+        iv = float(ivs.mean())
+        T = days_left / 365.0
+        xs2 = S * np.exp(-0.5 * iv * iv * T + iv * math.sqrt(T) * _Z)
+        pop_now = float(_W[pnl_q(ls, xs2) > 0].sum()) * 100
+
+    dist = []
+    for l in ls:
+        if l["side"] < 0:
+            dist.append((l["K"] - S) / S * 100 if l["typ"] == "CE" else (S - l["K"]) / S * 100)
+
+    mkey = tuple(sorted((l["sid"], l["side"], l["qty"]) for l in ls))
+    m = margin_cache.get(mkey)
+    margin = np.nan
+    merr = ""
+    if m and now - m[0] < 900:
+        margin = m[1]
+    else:
+        try:
+            total, _ = bundle_margin(margin_api, ls)
+            if total > 0:
+                margin = total
+                margin_cache[mkey] = (now, total)
+            else:
+                merr = "no margin returned"
+        except Exception as e:
+            merr = str(e)[:150]
+
+    hold_day = (cost / margin / days_left * 100) if (margin == margin and margin > 0 and cost > 0) else np.nan
+    return dict(
+        underlying=under, expiry=exp, dte_left=round(days_left, 1), spot=round(S, 2),
+        legs=" | ".join(f'{"Sell" if l["side"] < 0 else "Buy"} {l["K"]:g}{l["typ"]} x{l["qty"]}' for l in ls),
+        credit_rs=round(credit), cost_to_close_rs=round(cost), profit_now_rs=round(profit_now),
+        captured_pct=(round(profit_now / credit * 100, 1) if credit > 0 else np.nan),
+        margin_rs=(round(margin) if margin == margin else np.nan),
+        max_loss_rs=(round(max_loss) if max_loss == max_loss else np.nan),
+        stress_5pct_rs=round(stress),
+        hold_ret_per_day=(round(hold_day, 3) if hold_day == hold_day else np.nan),
+        short_dist_pct=(round(min(dist), 2) if dist else np.nan),
+        pop_now_pct=(round(pop_now, 1) if pop_now == pop_now else np.nan),
+        is_credit=credit > 0, margin_note=merr, updated=datetime.now(IST).strftime("%H:%M:%S"))
+
+
+def advise(b, p, bench_day):
+    """(label, reason) exit recommendation for one position bundle. p = thresholds dict."""
+    if not b.get("is_credit"):
+        return "n/a", "not a net-credit position"
+    credit, cost = b["credit_rs"], b["cost_to_close_rs"]
+    cap = b["captured_pct"]
+    if credit > 0 and cost >= p["stop_mult"] * credit:
+        return "STOP", f"cost to close is {cost / credit:.1f}x the credit (stop {p['stop_mult']:g}x)"
+    sd = b.get("short_dist_pct")
+    if sd == sd and sd is not None and sd <= 0:
+        return "STOP", "a short strike is in the money"
+    if cap == cap and cap >= p["target_capture"]:
+        return "EXIT", f"{cap:.0f}% of max profit captured (target {p['target_capture']:g}%)"
+    if cap == cap and b["dte_left"] <= p["gamma_days"] and cap >= p["gamma_capture"]:
+        return "EXIT", f"{b['dte_left']:.1f} days left and {cap:.0f}% captured: little left to earn, expiry risk is rising"
+    hd = b.get("hold_ret_per_day")
+    if (cap == cap and cap >= p["min_capture_redeploy"] and hd == hd and bench_day
+            and hd < p["redeploy_ratio"] * bench_day):
+        return "EXIT", (f"holding earns at most {hd:.2f}%/day on margin vs {bench_day:.2f}%/day "
+                        f"on new trades: redeploy the margin")
+    if sd == sd and sd is not None and sd <= p["proximity"]:
+        return "WATCH", f"spot is only {sd:.1f}% away from a short strike"
+    return "HOLD", "no exit signal"
+
+
+def run_positions_worker(api, margin_api):
+    chain_cache, margin_cache = {}, {}
+    while True:
+        try:
+            legs = parse_positions(api.get("/positions"))
+            POS_STATE["n_positions"] = len(legs)
+            groups = {}
+            for l in legs:
+                groups.setdefault((l["under"], l["expiry"]), []).append(l)
+            out = []
+            for (under, exp), ls in groups.items():
+                try:
+                    out.append(analyse_bundle(api, margin_api, under, exp, ls, chain_cache, margin_cache))
+                except Exception as e:
+                    out.append(dict(underlying=under, expiry=exp, error=str(e)[:200]))
+            POS_STATE.update(bundles=out, updated=datetime.now(IST), error="")
+        except Exception as e:
+            POS_STATE["error"] = str(e)[:300]
+        time.sleep(POS_REFRESH)
 
 
 # ---------- scanner 1: all-market, rotating ----------

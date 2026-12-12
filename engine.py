@@ -22,6 +22,7 @@ def start_all(client_id, token, run_main=True):
     margin_api = scanner.Api(client_id, token)      # separate pacing from the option-chain scanners
     threading.Thread(target=scanner.run_margin_worker, args=(margin_api, [main_store, shock_store]),
                      daemon=True).start()
+    threading.Thread(target=scanner.run_positions_worker, args=(api, margin_api), daemon=True).start()
     return main_store, shock_store
 
 
@@ -68,6 +69,7 @@ def apply_real_margin(df):
     df["margin_src"] = np.where(has, "Dhan", "est")
     df["ret_pct"] = np.where(has, df["profit_rs"] / df["margin_real"] * 100, df["ret_pct"]).round(2)
     df["ret_per_day"] = (df["ret_pct"] / df["dte"]).round(3)
+    df["ret_annual_pct"] = (df["ret_pct"] * 365 / df["dte"].clip(lower=1.0)).round(1)
     return df
 
 
