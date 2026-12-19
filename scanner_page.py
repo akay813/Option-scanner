@@ -2,15 +2,14 @@ from datetime import datetime
 
 import pandas as pd
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
 
 import engine
 import scanner
+import ui
 
-st_autorefresh(interval=30_000, key="refresh_main")   # page refresh every 30s
 store, _ = engine.start_all(st.secrets["DHAN_CLIENT_ID"], st.secrets["DHAN_ACCESS_TOKEN"], engine.RUN_MAIN)
 
-st.title("High-probability option selling scanner")
+ui.hero("Option Selling Scanner", "High-probability premium selling across F&O, with real Dhan margins, exit plans and payoff charts", "🔎")
 
 now = datetime.now(scanner.IST)
 if now.weekday() > 4 or not (9 * 60 + 15 <= now.hour * 60 + now.minute <= 15 * 60 + 30):
@@ -19,15 +18,17 @@ if now.weekday() > 4 or not (9 * 60 + 15 <= now.hour * 60 + now.minute <= 15 * 6
 # ---------- sidebar filters ----------
 with st.sidebar:
     exp_box = st.container()   # expiry picker is filled in once data is available
+    st.radio("Quick preset", ["Custom", "Conservative", "Balanced", "Aggressive"], horizontal=True,
+             key="sc_preset", on_change=ui.apply_preset, args=("sc_",))
     st.header("Filters")
-    min_pop = st.slider("Min POP %", 85, 99, 90)
-    min_ret = st.number_input("Min return % on margin", 0.0, 100.0, 1.0, 0.5)
+    min_pop = st.slider("Min POP %", 85, 99, 90, key="sc_min_pop")
+    min_ret = st.number_input("Min return % on margin", 0.0, 100.0, 1.0, 0.5, key="sc_min_ret")
     min_ann = st.number_input("Min annualised return % (0 = off)", 0, 100000, 0, 10)
     sort_by = st.selectbox("Sort by", ["Annualised return", "Return % on margin", "Return per day", "POP"])
     st.subheader("Capital / margin")
     max_margin = st.number_input("Max margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
     min_margin = st.number_input("Min margin per trade, Rs (0 = off)", 0, 100_000_000, 0, 5000)
-    only_real = st.checkbox("Only rows with real Dhan margin (recommended)", False)
+    only_real = st.checkbox("Only rows with real Dhan margin (recommended)", False, key="sc_only_real")
     max_stop_loss = st.number_input("Max loss at stop, Rs (0 = off)", 0, 100_000_000, 0, 500)
     strategies = st.multiselect(
         "Strategies",
@@ -36,21 +37,21 @@ with st.sidebar:
         default=["Short Put", "Short Call", "Short Strangle", "Bull Put Spread",
                  "Bear Call Spread", "Iron Condor"])
     kinds = st.multiselect("Underlying type", ["Index", "Stock"], default=["Index", "Stock"])
-    defined_only = st.checkbox("Defined-risk only (spreads/condors)", False)
-    max_spread = st.slider("Max bid-ask spread % (any leg)", 1, 50, 10)
-    min_oi = st.number_input("Min open interest (every leg)", 0, 10_000_000, 1000, 500)
+    defined_only = st.checkbox("Defined-risk only (spreads/condors)", False, key="sc_defined_only")
+    max_spread = st.slider("Max bid-ask spread % (any leg)", 1, 50, 10, key="sc_max_spread")
+    min_oi = st.number_input("Min open interest (every leg)", 0, 10_000_000, 1000, 500, key="sc_min_oi")
     st.subheader("Stress-test filters")
     min_pop_rv = st.slider("Min POP % at realized vol (0 = off)", 0, 99, 0)
-    min_sigma = st.number_input("Min breakeven distance (x expected move)", 0.0, 5.0, 1.0, 0.1)
+    min_sigma = st.number_input("Min breakeven distance (x expected move)", 0.0, 5.0, 1.0, 0.1, key="sc_min_sigma")
     min_ivrv = st.number_input("Min IV / realized-vol ratio (0 = off)", 0.0, 5.0, 0.0, 0.1)
     min_rr = st.number_input("Min reward : risk (0 = off)", 0.0, 5.0, 0.0, 0.05)
     pos_ev = st.checkbox("Positive expected value only (needs history data)", False)
     dte_rng = st.slider("Days to expiry", 0, 60, (0, 60))
     st.subheader("Context filters")
     min_hit = st.slider("Min historical hit % (0 = off)", 0, 99, 0)
-    hide_events = st.checkbox("Hide rows with an event before expiry", True)
+    hide_events = st.checkbox("Hide rows with an event before expiry", True, key="sc_hide_events")
     hide_trend = st.checkbox("Hide rows selling into a trend", False)
-    hide_exposed = st.checkbox("Hide short strikes inside the OI wall", False)
+    hide_exposed = st.checkbox("Hide short strikes inside the OI wall", False, key="sc_hide_exposed")
     st.subheader("Post-shock mode")
     min_shock = st.number_input("Min recent 1-day shock % (0 = off)", 0.0, 30.0, 0.0, 1.0)
     max_shock_days = st.slider("Shock within last N sessions", 1, 10, 5)
@@ -60,9 +61,12 @@ with st.sidebar:
 
 # ---------- data ----------
 rows = [r for lst in list(store.rows.values()) for r in lst]
-st.caption(f"Status: {store.status} | Chains loaded: {len(store.rows)} | "
-           f"Underlyings in universe: {store.n_universe} | "
-           f"Last successful pull: {store.last_ok.strftime('%H:%M:%S') if store.last_ok else '-'}")
+ui.chips([
+    (f"Scanner: {store.status}", ""),
+    (f"{len(store.rows)} chains loaded", "ok" if store.rows else "warn"),
+    (f"{store.n_universe} underlyings", ""),
+    ("last pull " + (store.last_ok.strftime("%H:%M:%S") if store.last_ok else "-"), ""),
+])
 st.caption(engine.margin_status())
 
 if not rows:
@@ -122,7 +126,6 @@ else:
         df = df[df.iv_vs_base >= min_ivbase]
     sort_col = {"Annualised return": "ret_annual_pct", "Return % on margin": "ret_pct", "Return per day": "ret_per_day", "POP": "pop_pct"}[sort_by]
     df = df.sort_values(sort_col, ascending=False).head(int(max_rows))
-    st.write(f"**{len(df)} strategies match**")
     order = ["underlying", "expiry", "dte", "strategy", "legs", "spot", "pop_pct",
              "pop_rv_pct", "profit_rs", "margin_rs", "margin_src", "ret_pct", "ret_annual_pct", "ret_per_day",
              "exit_target", "exit_stop", "stop_loss_rs", "stop_spot_dn", "stop_spot_up",
@@ -130,8 +133,9 @@ else:
              "stress_5pct_loss", "theta_day", "vega_1pt", "hist_hit_pct", "trend",
              "trend_5d_pct", "oi_wall", "event", "shock_pct", "shock_days_ago",
              "move_today_pct", "iv_vs_base", "min_oi", "max_spread_pct", "kind", "updated"]
-    st.dataframe(df[[c for c in order if c in df.columns]],
-                 use_container_width=True, hide_index=True)
+    essential = ["underlying", "expiry", "dte", "strategy", "legs", "pop_pct", "profit_rs", "margin_rs",
+                 "ret_pct", "ret_annual_pct", "reward_risk", "be_sigma", "stop_loss_rs"]
+    ui.explorer(df, "scan", order, essential)
     with st.expander("What do the columns mean?"):
         st.markdown("""
 - **pop_pct**: probability of profit using option-implied volatility.

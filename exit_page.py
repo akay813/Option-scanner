@@ -3,19 +3,15 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
 
 import engine
 import scanner
+import ui
 
-st_autorefresh(interval=30_000, key="refresh_exit")
 main_store, shock_store = engine.start_all(
     st.secrets["DHAN_CLIENT_ID"], st.secrets["DHAN_ACCESS_TOKEN"], engine.RUN_MAIN)
 
-st.title("Exit advisor")
-st.caption("Reads your open option positions from Dhan (read-only), values them at current prices and "
-           "tells you which are worth closing early so the margin can be redeployed. "
-           "It never places orders.")
+ui.hero("Exit Advisor", "Reads your open positions from Dhan (read-only) and tells you what to close early and redeploy", "🚪")
 
 # ---------- sidebar: rules ----------
 with st.sidebar:
@@ -78,11 +74,39 @@ else:
                                 if b.get("hold_ret_per_day") == b.get("hold_ret_per_day") else np.nan)
         out.append(d)
     df = pd.DataFrame(out)
-    order = ["advice", "reason", "underlying", "expiry", "dte_left", "legs", "spot", "credit_rs",
-             "cost_to_close_rs", "profit_now_rs", "captured_pct", "margin_rs", "hold_ret_per_day",
-             "hold_ret_annual", "short_dist_pct", "pop_now_pct", "max_loss_rs", "stress_5pct_rs",
-             "margin_note", "updated"]
-    st.dataframe(df[[c for c in order if c in df.columns]], use_container_width=True, hide_index=True)
+    tone_of = {"🔴 STOP": "bad", "🟢 EXIT": "good", "🟡 WATCH": "warn", "⚪ HOLD": ""}
+    for _, r in df.iterrows():
+        with st.container(border=True):
+            top_l, top_r = st.columns([3, 2])
+            top_l.markdown(f"### {r.get('advice', '?')}  -  {r['underlying']}  ({r['expiry']})")
+            top_r.markdown(f"_{r.get('reason', '')}_")
+            if "legs" not in r or not isinstance(r.get("legs"), str):
+                continue
+            st.caption(f"{r['legs']}   |   spot {r['spot']}   |   {r['dte_left']} days left")
+            cap = r.get("captured_pct")
+            if ui.ok(cap):
+                st.progress(float(min(max(cap, 0.0), 100.0)) / 100.0,
+                            text=f"{cap:.0f}% of the maximum profit captured")
+            ui.kpi_row([
+                ("Profit now", ui.inr(r["profit_now_rs"]), f"credit {ui.inr(r['credit_rs'])}",
+                 "good" if r["profit_now_rs"] > 0 else "bad"),
+                ("Cost to close", ui.inr(r["cost_to_close_rs"]), "buy back at ask", ""),
+                ("Margin tied up", ui.inr(r["margin_rs"]), r.get("margin_note") or "real (Dhan)", ""),
+                ("Remaining return", ui.pct(r.get("remaining_ret_pct"), 2),
+                 (f"{r['remaining_ret_annual']:.0f}% annualised" if ui.ok(r.get("remaining_ret_annual")) else "-")
+                 + (f" | new trades ~{bench_ann:.0f}%" if bench_ann else ""),
+                 "" if not (bench_ann and ui.ok(r.get("remaining_ret_annual")))
+                 else ("good" if r["remaining_ret_annual"] >= bench_ann else "warn")),
+                ("Distance to short strike", ui.pct(r.get("short_dist_pct")), "spot to nearest short", 
+                 "warn" if ui.ok(r.get("short_dist_pct")) and r["short_dist_pct"] <= prox else ""),
+                ("Chance still profitable", ui.pct(r.get("pop_now_pct"), 0), "model, at expiry", ""),
+            ])
+    with st.expander("Table view"):
+        order = ["advice", "reason", "underlying", "expiry", "dte_left", "legs", "spot", "credit_rs",
+                 "cost_to_close_rs", "profit_now_rs", "captured_pct", "margin_rs", "remaining_ret_pct",
+                 "remaining_ret_annual", "hold_ret_per_day", "short_dist_pct", "pop_now_pct", "max_loss_rs", "stress_5pct_rs",
+                 "margin_note", "updated"]
+        st.dataframe(df[[c for c in order if c in df.columns]], use_container_width=True, hide_index=True)
 
     good = df[df.advice.isin(["🟢 EXIT", "🔴 STOP"])] if "advice" in df else pd.DataFrame()
     freed = float(good.margin_rs.sum()) if len(good) and "margin_rs" in good else 0.0
@@ -96,7 +120,7 @@ else:
         if len(ideas):
             cols = ["underlying", "expiry", "dte", "strategy", "legs", "pop_pct", "profit_rs",
                     "margin_rs", "ret_pct", "ret_annual_pct", "reward_risk", "be_sigma", "stop_loss_rs"]
-            st.dataframe(ideas[[c for c in cols if c in ideas.columns]],
+            st.dataframe(ideas[[c for c in cols if c in ideas.columns]], column_config=ui._cfg(cols),
                          use_container_width=True, hide_index=True)
         else:
             st.write("No scanner trade fits within that much margin right now.")
@@ -106,6 +130,7 @@ else:
 - **STOP**: cost to close has reached {stop_mult:g}x the credit you received, or a short strike is in the money.
 - **EXIT (target)**: you have captured at least {target}% of the maximum profit. The rest is small money for the margin and risk still tied up.
 - **EXIT (final days)**: {gamma_days} days or fewer left and at least {gamma_cap}% captured. The remaining profit is tiny while gamma (sudden price sensitivity) rises.
+- **Remaining return**: the most you can still earn if the position expires worthless = cost to close / margin, shown as a % of margin and annualised (x 365 / days left, days floored at 1). Compare it with the annualised return of new trades.
 - **EXIT (redeploy)**: the most you can still earn per day on this margin (`hold_ret_per_day`, best case = cost to close / margin / days left) is below {ratio:g}x what the best new trades earn per day, and at least {min_cap_redeploy}% is captured.
 - **WATCH**: spot is within {prox:g}% of a short strike.
 - **captured_pct** = profit so far / credit received. **cost_to_close_rs** uses ask for your short legs and bid for your long legs. **margin_rs** is Dhan's real margin for the position.

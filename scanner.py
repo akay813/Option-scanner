@@ -816,6 +816,8 @@ def analyse_bundle(api, margin_api, under, exp, ls, chain_cache, margin_cache):
             merr = str(e)[:150]
 
     hold_day = (cost / margin / days_left * 100) if (margin == margin and margin > 0 and cost > 0) else np.nan
+    rem_pct = (cost / margin * 100) if (margin == margin and margin > 0 and cost > 0) else np.nan
+    rem_ann = (rem_pct * 365 / max(days_left, 1.0)) if rem_pct == rem_pct else np.nan
     return dict(
         underlying=under, expiry=exp, dte_left=round(days_left, 1), spot=round(S, 2),
         legs=" | ".join(f'{"Sell" if l["side"] < 0 else "Buy"} {l["K"]:g}{l["typ"]} x{l["qty"]}' for l in ls),
@@ -825,6 +827,8 @@ def analyse_bundle(api, margin_api, under, exp, ls, chain_cache, margin_cache):
         max_loss_rs=(round(max_loss) if max_loss == max_loss else np.nan),
         stress_5pct_rs=round(stress),
         hold_ret_per_day=(round(hold_day, 3) if hold_day == hold_day else np.nan),
+        remaining_ret_pct=(round(rem_pct, 2) if rem_pct == rem_pct else np.nan),
+        remaining_ret_annual=(round(rem_ann, 0) if rem_ann == rem_ann else np.nan),
         short_dist_pct=(round(min(dist), 2) if dist else np.nan),
         pop_now_pct=(round(pop_now, 1) if pop_now == pop_now else np.nan),
         is_credit=credit > 0, margin_note=merr, updated=datetime.now(IST).strftime("%H:%M:%S"))
@@ -858,6 +862,11 @@ def advise(b, p, bench_day):
 def run_positions_worker(api, margin_api):
     chain_cache, margin_cache = {}, {}
     while True:
+        try:
+            POS_STATE["funds"] = api.get("/fundlimit")
+            POS_STATE["funds_error"] = ""
+        except Exception as e:
+            POS_STATE["funds_error"] = str(e)[:200]
         try:
             legs = parse_positions(api.get("/positions"))
             POS_STATE["n_positions"] = len(legs)
