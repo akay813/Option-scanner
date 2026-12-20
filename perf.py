@@ -1,26 +1,33 @@
-"""perf.py - live absolute return and IRR since inception (no Streamlit in here, so it is testable)."""
+"""perf.py - live absolute return and IRR since inception (no Streamlit in here, so it is testable).
+
+Opening value and top-ups are read AUTOMATICALLY from Dhan's ledger (see ledger.auto_account).
+portfolio.csv is now only for optional overrides:  date,amount,type,note
+  type  opening  - fixed opening value (overrides the automatic one)
+        flow     - a deposit (+) or withdrawal (-) the ledger did not detect
+        ignore   - drop a detected flow with this date and amount
+        adjust   - one-off calibration added to the funds-based account value
+"""
 import os
 from datetime import date, datetime
 
-import numpy as np
 import pandas as pd
 
 import scanner
 
-INCEPTION = date(2026, 12, 9)         # inception: the opening account value on this date is the fixed starting value
-PORTFOLIO_FILE = "portfolio.csv"      # date,amount,type,note  (see the sample file)
+INCEPTION = date(2026, 12, 9)          # inception: performance is measured from the opening of this day
+PORTFOLIO_FILE = "portfolio.csv"
+FLOW_TOLERANCE = 1.0                   # Rs: a manual flow this close to a detected one is the same flow
 
 
-def load_flows(path=PORTFOLIO_FILE):
-    """Returns (flows, adjust). flows = sorted [(date, amount)] with + deposit / - withdrawal.
-    Rows with type 'adjust' are summed into a one-off calibration to the account value."""
-    flows, adjust = [], 0.0
+def load_portfolio(path=None):
+    path = path or PORTFOLIO_FILE
+    out = dict(opening=None, flows=[], adjust=0.0, ignores=[])
     if not os.path.exists(path):
-        return flows, adjust
+        return out
     try:
         df = pd.read_csv(path)
     except Exception:
-        return flows, adjust
+        return out
     for r in df.itertuples():
         try:
             amt = float(r.amount)
@@ -29,15 +36,63 @@ def load_flows(path=PORTFOLIO_FILE):
         if amt != amt:
             continue
         typ = str(getattr(r, "type", "flow")).strip().lower()
+        if typ in ("", "nan"):
+            typ = "flow"
+        note = str(getattr(r, "note", ""))
+        note = "" if note == "nan" else note
         if typ == "adjust":
-            adjust += amt
+            out["adjust"] += amt
             continue
         try:
             d = pd.to_datetime(r.date).date()
         except Exception:
+            d = None
+        if typ == "opening" or (typ == "flow" and d == INCEPTION):    # a flow dated on inception = opening value
+            out["opening"] = (out["opening"] or 0.0) + amt
             continue
-        flows.append((d, amt))
-    return sorted(flows), adjust
+        if d is None:
+            continue
+        if typ == "ignore":
+            out["ignores"].append((d, abs(amt)))
+        elif typ == "flow":
+            out["flows"].append((d, amt, note))
+    return out
+
+
+def resolve(temp_capital=0.0, today=None):
+    """Opening value and dated top-ups/withdrawals. Automatic from the Dhan ledger unless overridden."""
+    today = today or datetime.now(scanner.IST).date()
+    pf = load_portfolio()
+    auto = None
+    try:
+        import ledger
+        auto = ledger.auto_account()
+    except Exception:
+        auto = None
+    opening, src = None, ""
+    if pf["opening"] and pf["opening"] > 0:
+        opening, src = float(pf["opening"]), "portfolio.csv"
+    elif temp_capital and temp_capital > 0:
+        opening, src = float(temp_capital), "typed in the sidebar"
+    elif auto and auto.get("opening") and auto["opening"] > 0:
+        opening, src = float(auto["opening"]), "automatic, from the Dhan ledger"
+    if opening is None:
+        return None
+    flows = []
+    if auto:
+        for d, a, note in auto["flows"]:
+            if INCEPTION <= d <= today:
+                flows.append((d, a, note, "auto"))
+    for d, amt in pf["ignores"]:
+        for i, f in enumerate(flows):
+            if f[0] == d and abs(abs(f[1]) - amt) <= FLOW_TOLERANCE:
+                flows.pop(i)
+                break
+    for d, a, note in pf["flows"]:
+        if INCEPTION <= d <= today and not any(f[0] == d and abs(f[1] - a) <= FLOW_TOLERANCE for f in flows):
+            flows.append((d, a, note or "manual entry", "manual"))
+    flows.sort(key=lambda x: x[0])
+    return dict(opening=opening, opening_src=src, flows=flows, adjust=pf["adjust"], auto=auto)
 
 
 def xirr(cfs):
@@ -80,14 +135,10 @@ def compute_funds(temp_capital=0.0, override_value=0.0, now=None):
     """Funds-based live performance since inception. status: ok | setup | nofunds."""
     now = now or datetime.now(scanner.IST)
     today = now.date()
-    flows, adjust = load_flows()
-    flows = [(d, a) for d, a in flows if INCEPTION <= d <= today]      # nothing before inception counts
-    opening = sum(a for d, a in flows if d == INCEPTION)
-    if opening <= 0 and temp_capital and temp_capital > 0:              # typed into the sidebar instead
-        flows = sorted(flows + [(INCEPTION, float(temp_capital))])
-        opening = float(temp_capital)
-    if opening <= 0:
-        return dict(status="setup")                                     # the fixed opening value is required
+    rs = resolve(temp_capital, today)
+    if rs is None:
+        return dict(status="setup")
+    opening, flows, adjust = rs["opening"], [(d, a) for d, a, _, _ in rs["flows"]], rs["adjust"]
 
     bundles = [b for b in scanner.POS_STATE.get("bundles", []) if not b.get("error")]
     open_pnl = float(sum(b.get("profit_now_rs", 0) for b in bundles))
@@ -108,15 +159,15 @@ def compute_funds(temp_capital=0.0, override_value=0.0, now=None):
     else:
         return dict(status="nofunds", error=scanner.POS_STATE.get("funds_error", ""))
 
-    invested = float(sum(a for _, a in flows))
+    invested = opening + float(sum(a for _, a in flows))
     abs_rs = value - invested
-    abs_pct = (abs_rs / invested * 100.0) if invested > 0 else float("nan")
-    irr = xirr([(d, -a) for d, a in flows] + [(today, value)])
+    abs_pct = (abs_rs / opening * 100.0) if opening > 0 else float("nan")
+    irr = xirr([(INCEPTION, -opening)] + [(d, -a) for d, a in flows] + [(today, value)])
     return dict(status="ok", value=value, invested=invested, abs_rs=abs_rs, abs_pct=abs_pct,
                 irr_pct=(irr * 100.0 if irr is not None else float("nan")),
                 open_pnl=open_pnl, n_pos=len(bundles), liability=liability, adjust=adjust,
-                days=(today - INCEPTION).days, n_flows=len(flows), opening=opening, src=src,
-                detail=detail, updated=now.strftime("%H:%M:%S"))
+                days=(today - INCEPTION).days, n_flows=1 + len(flows), opening=opening,
+                opening_src=rs["opening_src"], src=src, detail=detail, updated=now.strftime("%H:%M:%S"))
 
 
 def compute(temp_capital=0.0, override_value=0.0, now=None):

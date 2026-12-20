@@ -157,10 +157,11 @@ def performance_banner():
     import perf
     with st.sidebar:
         with st.expander("Performance setup"):
-            temp = st.number_input(f"Total account value at opening on {perf.INCEPTION.strftime('%d %b %Y')} (Rs)",
+            st.caption("The opening value and your top-ups and withdrawals are read automatically from Dhan's ledger. "
+                       "Only use these boxes to override them.")
+            temp = st.number_input(f"Opening value override on {perf.INCEPTION.strftime('%d %b %Y')} (Rs, 0 = automatic)",
                                    0, 1_000_000_000, 0, 10_000, key="perf_temp_capital",
-                                   help="The fixed starting value. Used only if portfolio.csv has no row for that date. "
-                                        "Save it in portfolio.csv to keep it.")
+                                   help="Optional. Leave 0 to use the value read from Dhan's ledger.")
             over = st.number_input("Account value override (Rs, 0 = use Dhan)", 0, 1_000_000_000, 0, 10_000,
                                    key="perf_override",
                                    help="Use this if the Dhan-based value does not match the Dhan app.")
@@ -168,8 +169,8 @@ def performance_banner():
     since = perf.INCEPTION.strftime("%d %b %Y")
     if res["status"] == "setup":
         st.markdown(f'<div class="perf-label"><b>PORTFOLIO</b> &nbsp;since {since}</div>', unsafe_allow_html=True)
-        chips([(f"Enter the total account value at opening on {since} to see live return and IRR: "
-                "sidebar > Performance setup, or a row in portfolio.csv", "warn")])
+        chips([(f"Could not read your opening value from Dhan's ledger yet (needs a positive cash balance before {since}). "
+                "Wait for the first refresh, or type an override in the sidebar > Performance setup", "warn")])
         return
     if res["status"] == "nofunds":
         st.markdown(f'<div class="perf-label"><b>PORTFOLIO</b> &nbsp;since {since}</div>', unsafe_allow_html=True)
@@ -180,7 +181,8 @@ def performance_banner():
     tone = "good" if res["abs_rs"] >= 0 else "bad"
     st.markdown(
         f'<div class="perf-label"><b>PORTFOLIO</b> &nbsp;since {since} &nbsp;|&nbsp; day {res["days"]} '
-        f'&nbsp;|&nbsp; live {res["updated"]} &nbsp;|&nbsp; value from {res["src"]}</div>', unsafe_allow_html=True)
+        f'&nbsp;|&nbsp; live {res["updated"]} &nbsp;|&nbsp; value from {res["src"]} &nbsp;|&nbsp; '
+        f'opening: {res.get("opening_src", "")}</div>', unsafe_allow_html=True)
     kpi_row([
         ("Absolute return", sg(res["abs_pct"], lambda v: f"{v:.2f}%") if ok(res["abs_pct"]) else "-",
          sg(res["abs_rs"], inr), tone, "big"),
@@ -189,7 +191,7 @@ def performance_banner():
          tone, "big"),
         ("Account value", inr(res["value"]), "live, open trades marked to market", "", ""),
         ("Starting value", inr(res["opening"]),
-         f"fixed, opening {since}" + (f" + {res['n_flows'] - 1} later flows" if res["n_flows"] > 1 else ""), "", ""),
+         f"fixed, opening {since}" + (f" + {res['n_flows'] - 1} top-up/withdrawal(s)" if res["n_flows"] > 1 else ""), "", ""),
         ("Open P&L", inr(res["open_pnl"]), f"{res['n_pos']} open strategies",
          "good" if res["open_pnl"] > 0 else ("bad" if res["open_pnl"] < 0 else ""), ""),
     ])

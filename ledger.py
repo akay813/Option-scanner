@@ -6,6 +6,8 @@ How it works
 - A bundle's profit is recognised when all its contracts are flat or expired (realised). Bundles still open
   are marked to market at today's prices (unrealised, only when the period ends today).
 - Account value on any date = opening value + later deposits/withdrawals + realised profit recognised so far.
+- The opening value and the deposits/withdrawals are read automatically from Dhan's ledger (GET /v2/ledger):
+  opening value = ledger cash balance before inception + positions carried in, valued at cost.
 """
 import re
 import time
@@ -18,7 +20,9 @@ import pandas as pd
 import perf
 import scanner
 
-LEDGER_STATE = {"trades": [], "updated": None, "error": "", "raw": 0, "skipped": 0}
+LEDGER_STATE = {"trades": [], "updated": None, "error": "", "raw": 0, "skipped": 0,
+                "entries": [], "ledger_updated": None, "ledger_error": ""}
+LEDGER_LOOKBACK_DAYS = 180
 LOOKBACK_DAYS = 45      # fetch this far before inception so positions opened earlier can be matched
 REFRESH = 300           # seconds between trade-history refreshes
 CHARGE_KEYS = ("sebitax", "stt", "brokeragecharges", "servicetax", "exchangetransactioncharges", "stampduty")
@@ -31,7 +35,7 @@ def _norm(d):
 
 def _num(v, default=0.0):
     try:
-        x = float(v)
+        x = float(str(v).replace(",", "")) if isinstance(v, str) else float(v)
         return x if x == x else default
     except (TypeError, ValueError):
         return default
@@ -40,6 +44,8 @@ def _num(v, default=0.0):
 def _items(res):
     if isinstance(res, list):
         return res
+    if isinstance(res, dict) and "narration" in {str(k).lower() for k in res}:     # a single ledger entry
+        return [res]
     if isinstance(res, dict):
         d = res.get("data", res.get("trades"))
         if isinstance(d, list):
@@ -107,6 +113,97 @@ def fetch_raw(api, start, end):
     return out
 
 
+FLOW_STRONG = re.compile(r"PAYBNK|FUNDS?\s*(ADD|DEPOSIT|WITHDRAW)")
+FLOW_WEAK = re.compile(r"FUNDS?\s*(TRANSFER|RECEIV|PAYIN|PAY-IN|PAYOUT|PAY-OUT)|PAY[\s-]?(IN|OUT)\b|"
+                       r"\b(UPI|NEFT|IMPS|RTGS)\b|BANK\s*(RECEIPT|PAYMENT)")
+NOT_FLOW = re.compile(r"OBLIGATION|BROKERAGE|\bSTT\b|CHARGES|SETTLEMENT|\bFNO\b|F&O|\bBILL\b|\bDP\b|\bAMC\b|"
+                      r"INTEREST|PLEDGE|\bMTF\b")
+
+
+def classify_flow(text, debit, credit):
+    """Deposit (+) or withdrawal (-) amount if this ledger line is a fund transfer, else None."""
+    t = text.upper()
+    amount = credit - debit
+    if amount == 0:
+        return None
+    if FLOW_STRONG.search(t):
+        return amount
+    if FLOW_WEAK.search(t) and not NOT_FLOW.search(t):
+        return amount
+    return None
+
+
+def parse_ledger(raw):
+    out = []
+    for e in raw:
+        n = _norm(e)
+        d = pd.to_datetime(n.get("voucherdate"), errors="coerce")
+        if d is pd.NaT or d != d:
+            continue
+        debit, credit, runbal = _num(n.get("debit")), _num(n.get("credit")), _num(n.get("runbal"))
+        narr, desc = str(n.get("narration") or ""), str(n.get("voucherdesc") or "")
+        out.append(dict(date=d.date(), narration=narr, voucherdesc=desc, debit=debit, credit=credit,
+                        runbal=runbal, flow=classify_flow(narr + " " + desc, debit, credit)))
+    if len(out) > 1 and out[0]["date"] > out[-1]["date"]:      # newest-first -> oldest-first
+        out.reverse()
+    return sorted(out, key=lambda x: x["date"])                # stable: keeps order within a day
+
+
+def fetch_ledger(api, start, end):
+    return _items(api.get(f"/ledger?from-date={start.isoformat()}&to-date={end.isoformat()}"))
+
+
+def prev_trading_day(d):
+    d = d - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def settled_cutoff():
+    """Trades dated before this had settled into the ledger cash balance by the opening of inception day
+    (F&O premium settles next day, so the last trading day before inception is still pending)."""
+    return prev_trading_day(perf.INCEPTION)
+
+
+def contract_split(ts, cutoff):
+    """The part of a contract's trades that was already in the ledger cash balance at the opening."""
+    S = [t for t in ts if t["date"] < cutoff]
+    net = cash = ch = 0
+    by = {1: [0, 0.0], -1: [0, 0.0]}
+    for t in S:
+        net += t["side"] * t["qty"]
+        cash += -t["side"] * t["qty"] * t["px"]
+        ch += t["charges"]
+        by[t["side"]][0] += t["qty"]
+        by[t["side"]][1] += t["qty"] * t["px"]
+    entry = 0.0
+    if net != 0:
+        q, v = by[1 if net > 0 else -1]
+        entry = v / q if q else 0.0
+    return dict(net=net, entry=entry, cash=cash, ch=ch, cost_basis=net * entry)
+
+
+def cost_basis_open(trades):
+    by = defaultdict(list)
+    for t in sorted(trades, key=lambda x: x["dt"]):
+        by[t["sid"]].append(t)
+    cutoff = settled_cutoff()
+    return float(sum(contract_split(ts, cutoff)["cost_basis"] for ts in by.values()))
+
+
+def auto_account():
+    """Opening value and dated top-ups/withdrawals read from the Dhan ledger (None if not available yet)."""
+    if LEDGER_STATE["ledger_updated"] is None:
+        return None
+    ents = LEDGER_STATE["entries"]
+    before = [e for e in ents if e["date"] < perf.INCEPTION]
+    cash = before[-1]["runbal"] if before else 0.0
+    cb = cost_basis_open(LEDGER_STATE["trades"])
+    flows = [(e["date"], e["flow"], e["narration"]) for e in ents if e["flow"] and e["date"] >= perf.INCEPTION]
+    return dict(opening=cash + cb, cash=cash, cost_basis=cb, flows=flows)
+
+
 def run_ledger_worker(api):
     while True:
         try:
@@ -121,6 +218,12 @@ def run_ledger_worker(api):
                                 updated=datetime.now(scanner.IST), error="")
         except Exception as e:
             LEDGER_STATE["error"] = str(e)[:300]
+        try:
+            today = datetime.now(scanner.IST).date()
+            ents = parse_ledger(fetch_ledger(api, perf.INCEPTION - timedelta(days=LEDGER_LOOKBACK_DAYS), today))
+            LEDGER_STATE.update(entries=ents, ledger_updated=datetime.now(scanner.IST), ledger_error="")
+        except Exception as e:
+            LEDGER_STATE["ledger_error"] = str(e)[:300]
         time.sleep(REFRESH)
 
 
@@ -180,8 +283,10 @@ def build_bundles(trades, today, pos_bundles):
     for t in sorted(trades, key=lambda x: x["dt"]):
         by[t["sid"]].append(t)
 
+    cutoff = settled_cutoff()
     contracts, worthless, unpriced = [], 0, 0
     for sid, ts in by.items():
+        sp = contract_split(ts, cutoff)
         net, cash, ch, last_flat, maxabs = 0, 0.0, 0.0, None, 0
         side0, eq, ev = ts[0]["side"], 0, 0.0
         for t in ts:
@@ -199,20 +304,21 @@ def build_bundles(trades, today, pos_bundles):
                  qty=maxabs, entry=(ev / eq if eq else t0["px"]), net=net, cash=cash, charges=ch,
                  open_date=t0["date"])
         exp_d = date.fromisoformat(t0["expiry"])
+        base = -sp["cash"] - sp["cost_basis"] - (-sp["ch"])     # removes what the opening value already holds
         if net == 0:
-            c.update(status="closed", close_date=last_flat or ts[-1]["date"], pnl=cash - ch)
+            c.update(status="closed", close_date=last_flat or ts[-1]["date"], pnl=cash - ch + base)
         elif exp_d < today:
             S = _close_on(t0["under"], exp_d)
             if S is None:
                 intr, worthless = 0.0, worthless + 1
             else:
                 intr = max(S - t0["K"], 0) if t0["typ"] == "CE" else max(t0["K"] - S, 0)
-            c.update(status="expired", close_date=exp_d, pnl=cash + net * intr - ch)
+            c.update(status="expired", close_date=exp_d, pnl=cash + net * intr - ch + base)
         else:
             now = now_map.get(sid)
             if now is None:
                 now, unpriced = c["entry"], unpriced + 1
-            c.update(status="open", close_date=None, pnl=cash + net * now - ch)
+            c.update(status="open", close_date=None, pnl=cash + net * now - ch + base)
         contracts.append(c)
 
     groups = defaultdict(list)
@@ -242,31 +348,25 @@ GROUPS = {"Underlying": lambda b: b["under"], "Strategy": lambda b: b["strategy"
           "Expiry": lambda b: b["expiry"], "Index vs Stock": lambda b: b["kind"]}
 
 
-def analyse(start, end, include_legacy=True, group="Underlying", temp_capital=0.0,
-            override_value=0.0, now=None):
+def analyse(start, end, group="Underlying", temp_capital=0.0, override_value=0.0, now=None):
     now = now or datetime.now(scanner.IST)
     today = now.date()
-    flows, _ = perf.load_flows()
-    flows = [(d, a) for d, a in flows if perf.INCEPTION <= d <= today]
-    opening = sum(a for d, a in flows if d == perf.INCEPTION)
-    if opening <= 0 and temp_capital and temp_capital > 0:
-        flows = sorted(flows + [(perf.INCEPTION, float(temp_capital))])
-        opening = float(temp_capital)
-    if opening <= 0:
-        return dict(status="setup")
-    if not LEDGER_STATE["trades"]:
-        return dict(status="noledger", error=LEDGER_STATE["error"])
+    if LEDGER_STATE["updated"] is None:
+        return dict(status="noledger", error=LEDGER_STATE["error"] or LEDGER_STATE["ledger_error"])
+    rs = perf.resolve(temp_capital, today)
+    if rs is None:
+        return dict(status="setup", error=LEDGER_STATE["ledger_error"])
+    opening = rs["opening"]
+    flows = [(d, a) for d, a, _, _ in rs["flows"]]
 
     start, end = max(start, perf.INCEPTION), min(end, today)
     if start > end:
         start = end
     bundles, meta = build_bundles(LEDGER_STATE["trades"], today, scanner.POS_STATE.get("bundles", []))
-    if not include_legacy:
-        bundles = [b for b in bundles if not b["legacy"]]
     # bundles that closed before inception are not part of this performance
     bundles = [b for b in bundles if b["status"] == "open" or b["close_date"] >= perf.INCEPTION]
 
-    later = [(d, a) for d, a in flows if d > perf.INCEPTION]
+    later = flows
     closed = [b for b in bundles if b["status"] == "closed"]
     opens = [b for b in bundles if b["status"] == "open"]
     v_start = (opening + sum(a for d, a in later if d < start)
@@ -338,8 +438,8 @@ def analyse(start, end, include_legacy=True, group="Underlying", temp_capital=0.
     notes = []
     legacy_n = sum(1 for b in counted if b["legacy"])
     if legacy_n:
-        notes.append(f"{legacy_n} strateg{'y was' if legacy_n == 1 else 'ies were'} opened before inception: their "
-                     "full profit is counted when they close (some of it accrued before the opening value was taken).")
+        notes.append(f"{legacy_n} strateg{'y was' if legacy_n == 1 else 'ies were'} already open at inception: they are "
+                     "carried in the opening value at cost, so only the profit after inception is counted.")
     if meta["worthless"]:
         notes.append(f"{meta['worthless']} expired contract(s) had no underlying price available and were treated "
                      "as expiring worthless.")
@@ -356,8 +456,12 @@ def analyse(start, end, include_legacy=True, group="Underlying", temp_capital=0.
     headline = dict(status="ok", value=v_end, opening=opening, invested=opening, abs_rs=abs_rs, abs_pct=abs_pct,
                     irr_pct=(irr * 100.0 if irr is not None else float("nan")), open_pnl=open_pnl_all,
                     n_pos=len(opens), liability=0.0, adjust=0.0, days=(today - perf.INCEPTION).days,
-                    n_flows=len(flows), src="trade ledger", detail={}, updated=now.strftime("%H:%M:%S"))
+                    n_flows=1 + len(flows), opening_src=rs["opening_src"], src="trade ledger", detail={},
+                    updated=now.strftime("%H:%M:%S"))
+    ft = pd.DataFrame([dict(date=d, amount=a, kind="Top-up" if a > 0 else "Withdrawal", source=src, note=note)
+                       for d, a, note, src in rs["flows"]])
     return dict(status="ok", headline=headline, start=start, end=end, v_start=v_start, v_end=v_end,
+                opening=opening, opening_src=rs["opening_src"], flows_table=ft, auto=rs["auto"],
                 realized=realized, unrealized=unreal, curve=curve, contributors=contributors,
                 bundles=bund_df, notes=notes, n_bundles=len(counted),
                 win_rate=(sum(1 for b in counted if b["pnl"] > 0) / len(counted) * 100 if counted else float("nan")))
@@ -366,5 +470,5 @@ def analyse(start, end, include_legacy=True, group="Underlying", temp_capital=0.
 def headline(temp_capital=0.0, override_value=0.0, now=None):
     """Same numbers as the Performance page's default view (inception -> today), for the top banner."""
     now = now or datetime.now(scanner.IST)
-    r = analyse(perf.INCEPTION, now.date(), True, "Underlying", temp_capital, override_value, now)
+    r = analyse(perf.INCEPTION, now.date(), "Underlying", temp_capital, override_value, now)
     return r["headline"] if r["status"] == "ok" else r

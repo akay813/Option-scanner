@@ -51,13 +51,11 @@ else:
         rng = st.slider("Start - end date", min_value=inc, max_value=today, value=(inc, today),
                         key="pf_range", format="DD MMM YYYY", on_change=_on_slider)
         group = st.selectbox("Break up contributors by", list(ledger.GROUPS), key="pf_group")
-        legacy = st.checkbox("Include positions opened before inception", True, key="pf_legacy",
-                             help="Their full profit is counted when they close.")
 
     preset = st.session_state.get("pf_preset", "Since inception")
     s, e = _range_for(preset) if preset != "Custom" else (rng[0], rng[1])
 
-    res = ledger.analyse(s, e, legacy, group,
+    res = ledger.analyse(s, e, group,
                          temp_capital=float(st.session_state.get("perf_temp_capital", 0) or 0),
                          override_value=float(st.session_state.get("perf_override", 0) or 0), now=now)
     ls = ledger.LEDGER_STATE
@@ -68,8 +66,10 @@ else:
     ])
 
     if res["status"] == "setup":
-        st.info(f"Enter the total account value at opening on {inc.strftime('%d %b %Y')} (sidebar > Performance "
-                "setup, or a row in portfolio.csv) to see your return and IRR.")
+        st.info(f"I could not read your opening value from Dhan's ledger yet"
+                + (f" (last problem: {res['error']})" if res.get("error") else "")
+                + f". It is the cash balance before {inc.strftime('%d %b %Y')}. You can also type an override in "
+                  "the sidebar > Performance setup.")
     elif res["status"] == "noledger":
         st.warning("Waiting for Dhan's trade history" + (f" - last problem: {res['error']}" if res.get("error") else "")
                    + ". The top banner still shows the funds-based estimate.")
@@ -77,10 +77,11 @@ else:
         sg = lambda x, f: ("+" if x >= 0 else "-") + f(abs(x))
         h = res["headline"]
         tone = "good" if res["v_end"] - res["v_start"] >= 0 else "bad"
-        abs_rs = res["v_end"] - res["v_start"] - sum(a for d, a in perf.load_flows()[0] if d > inc and s <= d <= e)
+        # flows inside this period (top-ups / withdrawals read from the ledger)
+        flows = [(d, a) for d, a, _, _ in perf.resolve(float(st.session_state.get("perf_temp_capital", 0) or 0), today)["flows"]
+                 if res["start"] <= d <= res["end"]]
+        abs_rs = res["v_end"] - res["v_start"] - sum(a for _, a in flows)
         pct = abs_rs / res["v_start"] * 100 if res["v_start"] > 0 else float("nan")
-        # IRR for this period (the headline dict is always since inception)
-        flows = [(d, a) for d, a in perf.load_flows()[0] if d > inc and s <= d <= e]
         irr = perf.xirr([(res["start"], -res["v_start"])] + [(d, -a) for d, a in flows] + [(res["end"], res["v_end"])])
         irr_pct = irr * 100 if irr is not None else float("nan")
         days = (res["end"] - res["start"]).days + 1
@@ -100,6 +101,7 @@ else:
             ("Win rate", ui.pct(res["win_rate"], 0), "of those strategies", ""),
         ])
 
+        a = res["auto"] or {}
         t_eq, t_co, t_dt = st.tabs(["📈 Equity curve", "🧩 Contributors", "📒 Details and checks"])
 
         with t_eq:
@@ -140,6 +142,19 @@ else:
                                  use_container_width=True)
 
         with t_dt:
+            st.markdown("**Opening value (fixed starting point)**")
+            if a and res["opening_src"].startswith("automatic"):
+                st.markdown(f"Ledger cash balance before {inc.strftime('%d %b %Y')}: **{ui.inr(a['cash'])}**, plus positions "
+                            f"carried in valued at cost: **{ui.inr(a['cost_basis'])}** = **{ui.inr(res['opening'])}**.")
+            else:
+                st.markdown(f"**{ui.inr(res['opening'])}** (source: {res['opening_src']}).")
+            st.markdown("**Top-ups and withdrawals used for the IRR**")
+            if res["flows_table"].empty:
+                st.write("None detected since inception.")
+            else:
+                st.dataframe(res["flows_table"], hide_index=True, use_container_width=True)
+                st.caption("Detected from the Dhan ledger by narration (fund transfers). If one is wrong or missing, add a row to "
+                           "portfolio.csv with type flow (add) or ignore (remove).")
             st.markdown("**All strategies in the period**")
             if res["bundles"].empty:
                 st.write("None.")
@@ -159,4 +174,5 @@ else:
                             f"{ui.inr(funds['value'])} (difference {ui.inr(diff)}). Differences come from charges, "
                             "interest, holdings, trades the ledger could not read, or the funds formula.")
             st.caption(f"Trade history: {ls['raw']} raw rows, {len(ls['trades'])} option trades used, "
-                       f"{ls['skipped']} skipped (non-option or duplicates).")
+                       f"{ls['skipped']} skipped (non-option or duplicates). Ledger: {len(ls['entries'])} entries"
+                       + (f" (problem: {ls['ledger_error']})" if ls["ledger_error"] else "") + ".")
