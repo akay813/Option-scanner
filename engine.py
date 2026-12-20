@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+import ledger
 import scanner
 
 
@@ -23,6 +24,7 @@ def start_all(client_id, token, run_main=True):
     threading.Thread(target=scanner.run_margin_worker, args=(margin_api, [main_store, shock_store]),
                      daemon=True).start()
     threading.Thread(target=scanner.run_positions_worker, args=(api, margin_api), daemon=True).start()
+    threading.Thread(target=ledger.run_ledger_worker, args=(api,), daemon=True).start()
     return main_store, shock_store
 
 

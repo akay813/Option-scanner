@@ -1,0 +1,162 @@
+from datetime import datetime, timedelta
+
+import pandas as pd
+import streamlit as st
+
+import engine
+import ledger
+import perf
+import scanner
+import ui
+
+engine.start_all(st.secrets["DHAN_CLIENT_ID"], st.secrets["DHAN_ACCESS_TOKEN"], engine.RUN_MAIN)
+
+ui.hero("Performance", "Live absolute return and IRR since inception, and who contributed to it", "📈")
+
+now = datetime.now(scanner.IST)
+today = now.date()
+inc = perf.INCEPTION
+
+PRESETS = ["Since inception", "This week", "Last 7 days", "Month to date", "Custom"]
+
+
+def _range_for(name):
+    if name == "This week":
+        s = today - timedelta(days=today.weekday())
+    elif name == "Last 7 days":
+        s = today - timedelta(days=6)
+    elif name == "Month to date":
+        s = today.replace(day=1)
+    else:
+        s = inc
+    return (max(inc, s), today)
+
+
+def _on_preset():
+    p = st.session_state.get("pf_preset", "Since inception")
+    if p != "Custom":
+        st.session_state["pf_range"] = _range_for(p)
+
+
+def _on_slider():
+    st.session_state["pf_preset"] = "Custom"
+
+
+if today < inc:
+    st.info(f"Inception is {inc.strftime('%d %b %Y')}. Performance will appear from that date.")
+else:
+    with st.sidebar:
+        st.header("Period")
+        st.selectbox("Quick period", PRESETS, key="pf_preset", on_change=_on_preset)
+        rng = st.slider("Start - end date", min_value=inc, max_value=today, value=(inc, today),
+                        key="pf_range", format="DD MMM YYYY", on_change=_on_slider)
+        group = st.selectbox("Break up contributors by", list(ledger.GROUPS), key="pf_group")
+        legacy = st.checkbox("Include positions opened before inception", True, key="pf_legacy",
+                             help="Their full profit is counted when they close.")
+
+    preset = st.session_state.get("pf_preset", "Since inception")
+    s, e = _range_for(preset) if preset != "Custom" else (rng[0], rng[1])
+
+    res = ledger.analyse(s, e, legacy, group,
+                         temp_capital=float(st.session_state.get("perf_temp_capital", 0) or 0),
+                         override_value=float(st.session_state.get("perf_override", 0) or 0), now=now)
+    ls = ledger.LEDGER_STATE
+    ui.chips([
+        (f"Period {s.strftime('%d %b %Y')} to {e.strftime('%d %b %Y')}", ""),
+        (f"{len(ls['trades'])} option trades read", "ok" if ls["trades"] else "warn"),
+        ("ledger updated " + (ls["updated"].strftime("%H:%M:%S") if ls["updated"] else "-"), ""),
+    ])
+
+    if res["status"] == "setup":
+        st.info(f"Enter the total account value at opening on {inc.strftime('%d %b %Y')} (sidebar > Performance "
+                "setup, or a row in portfolio.csv) to see your return and IRR.")
+    elif res["status"] == "noledger":
+        st.warning("Waiting for Dhan's trade history" + (f" - last problem: {res['error']}" if res.get("error") else "")
+                   + ". The top banner still shows the funds-based estimate.")
+    else:
+        sg = lambda x, f: ("+" if x >= 0 else "-") + f(abs(x))
+        h = res["headline"]
+        tone = "good" if res["v_end"] - res["v_start"] >= 0 else "bad"
+        abs_rs = res["v_end"] - res["v_start"] - sum(a for d, a in perf.load_flows()[0] if d > inc and s <= d <= e)
+        pct = abs_rs / res["v_start"] * 100 if res["v_start"] > 0 else float("nan")
+        # IRR for this period (the headline dict is always since inception)
+        flows = [(d, a) for d, a in perf.load_flows()[0] if d > inc and s <= d <= e]
+        irr = perf.xirr([(res["start"], -res["v_start"])] + [(d, -a) for d, a in flows] + [(res["end"], res["v_end"])])
+        irr_pct = irr * 100 if irr is not None else float("nan")
+        days = (res["end"] - res["start"]).days + 1
+        ui.kpi_row([
+            ("Absolute return", sg(pct, lambda v: f"{v:.2f}%") if ui.ok(pct) else "-", sg(abs_rs, ui.inr), tone, "big"),
+            ("IRR (annualised)", sg(irr_pct, lambda v: f"{v:.1f}%") if ui.ok(irr_pct) else "-",
+             f"annualised from {days} day(s)" + (": treat with caution" if days < 90 else ""), tone, "big"),
+            ("Value at start", ui.inr(res["v_start"]), f"as on {res['start'].strftime('%d %b %Y')}", "", ""),
+            ("Value at end", ui.inr(res["v_end"]), f"as on {res['end'].strftime('%d %b %Y')}", "", ""),
+        ])
+        ui.kpi_row([
+            ("Realised profit", ui.inr(res["realized"]), "strategies closed or expired in the period",
+             "good" if res["realized"] > 0 else ("bad" if res["realized"] < 0 else "")),
+            ("Unrealised (open)", ui.inr(res["unrealized"]),
+             "marked to market, shown when the period ends today" if res["end"] == today else "not shown for past end dates", ""),
+            ("Strategies counted", f"{res['n_bundles']}", "closed in period" + (" + open now" if res["end"] == today else ""), ""),
+            ("Win rate", ui.pct(res["win_rate"], 0), "of those strategies", ""),
+        ])
+
+        t_eq, t_co, t_dt = st.tabs(["📈 Equity curve", "🧩 Contributors", "📒 Details and checks"])
+
+        with t_eq:
+            if len(res["curve"]) < 2:
+                st.info("Pick a longer period to see the curve.")
+            else:
+                ui.show_chart(ui.equity_chart(res["curve"]))
+                st.markdown("**Profit recognised each day**")
+                ui.show_chart(ui.daily_bars(res["curve"]))
+            st.caption("A strategy's profit is recognised on the day it is fully closed or expires. "
+                       "Open strategies are marked to market only on the final point (today).")
+
+        with t_co:
+            cdf = res["contributors"]
+            if cdf is None or cdf.empty:
+                st.info("No strategies were closed in this period yet.")
+            else:
+                st.markdown(f"**Contributors by {group.lower()}**")
+                ui.show_chart(ui.contributor_bars(cdf))
+                C = st.column_config
+                cfg = {"contributor": C.TextColumn("Contributor"),
+                       "pnl": C.NumberColumn("P&L Rs", format="%d"),
+                       "contribution_pct": C.NumberColumn("Contribution to portfolio %", format="%.2f"),
+                       "own_return_pct": C.NumberColumn("Own return % (on avg capital)", format="%.2f"),
+                       "own_irr_pct": C.NumberColumn("Own IRR % (annualised)", format="%.0f"),
+                       "avg_capital": C.NumberColumn("Avg capital Rs", format="%d"),
+                       "strategies": C.NumberColumn("Strategies", format="%d"),
+                       "win_rate_pct": C.NumberColumn("Win %", format="%.0f"),
+                       "avg_days_held": C.NumberColumn("Avg days held", format="%.1f")}
+                st.caption("Tap a row to see its individual strategies. Own return = profit / average capital used; "
+                           "own IRR annualises the return on the margin deployed, using entry and exit dates.")
+                idx = ui._table(cdf.reset_index(drop=True), "pf_contrib", cfg)
+                if idx is not None and idx < len(cdf):
+                    who = cdf.reset_index(drop=True).iloc[idx]["contributor"]
+                    b = res["bundles"]
+                    st.markdown(f"### {who}: strategies")
+                    st.dataframe(b[b.group_key == who].drop(columns=["group_key"]), hide_index=True,
+                                 use_container_width=True)
+
+        with t_dt:
+            st.markdown("**All strategies in the period**")
+            if res["bundles"].empty:
+                st.write("None.")
+            else:
+                st.dataframe(res["bundles"].drop(columns=["group_key"]), hide_index=True, use_container_width=True)
+            st.markdown("**Notes and assumptions**")
+            for n in res["notes"]:
+                st.markdown(f"- {n}")
+            st.markdown("- Account value on a date = opening value + later deposits/withdrawals + profit recognised so far. "
+                        "Charges are included when Dhan reports them on the trade.")
+            st.markdown("- Equity and futures trades, dividends and interest are not included.")
+            funds = perf.compute_funds(float(st.session_state.get("perf_temp_capital", 0) or 0),
+                                       float(st.session_state.get("perf_override", 0) or 0), now)
+            if funds.get("status") == "ok" and res["end"] == today:
+                diff = res["v_end"] - funds["value"]
+                st.markdown(f"**Reconciliation with Dhan funds:** ledger value {ui.inr(res['v_end'])} vs funds-based "
+                            f"{ui.inr(funds['value'])} (difference {ui.inr(diff)}). Differences come from charges, "
+                            "interest, holdings, trades the ledger could not read, or the funds formula.")
+            st.caption(f"Trade history: {ls['raw']} raw rows, {len(ls['trades'])} option trades used, "
+                       f"{ls['skipped']} skipped (non-option or duplicates).")

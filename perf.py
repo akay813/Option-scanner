@@ -7,7 +7,7 @@ import pandas as pd
 
 import scanner
 
-INCEPTION = date(2026, 2, 9)          # your inception date
+INCEPTION = date(2026, 12, 9)         # inception: the opening account value on this date is the fixed starting value
 PORTFOLIO_FILE = "portfolio.csv"      # date,amount,type,note  (see the sample file)
 
 
@@ -76,20 +76,22 @@ def _f(d, *names):
     return 0.0
 
 
-def compute(temp_capital=0.0, override_value=0.0, now=None):
-    """Live performance since inception. status: ok | setup | nofunds."""
+def compute_funds(temp_capital=0.0, override_value=0.0, now=None):
+    """Funds-based live performance since inception. status: ok | setup | nofunds."""
     now = now or datetime.now(scanner.IST)
     today = now.date()
     flows, adjust = load_flows()
-    if not flows and temp_capital and temp_capital > 0:
-        flows = [(INCEPTION, float(temp_capital))]
-    flows = [(d, a) for d, a in flows if d <= today]
-    if not flows:
-        return dict(status="setup")
+    flows = [(d, a) for d, a in flows if INCEPTION <= d <= today]      # nothing before inception counts
+    opening = sum(a for d, a in flows if d == INCEPTION)
+    if opening <= 0 and temp_capital and temp_capital > 0:              # typed into the sidebar instead
+        flows = sorted(flows + [(INCEPTION, float(temp_capital))])
+        opening = float(temp_capital)
+    if opening <= 0:
+        return dict(status="setup")                                     # the fixed opening value is required
 
     bundles = [b for b in scanner.POS_STATE.get("bundles", []) if not b.get("error")]
-    open_pnl = float(sum(b["profit_now_rs"] for b in bundles))
-    liability = float(sum(b["cost_to_close_rs"] for b in bundles))
+    open_pnl = float(sum(b.get("profit_now_rs", 0) for b in bundles))
+    liability = float(sum(b.get("cost_to_close_rs", 0) for b in bundles))
     funds = scanner.POS_STATE.get("funds")
 
     detail = {}
@@ -113,5 +115,21 @@ def compute(temp_capital=0.0, override_value=0.0, now=None):
     return dict(status="ok", value=value, invested=invested, abs_rs=abs_rs, abs_pct=abs_pct,
                 irr_pct=(irr * 100.0 if irr is not None else float("nan")),
                 open_pnl=open_pnl, n_pos=len(bundles), liability=liability, adjust=adjust,
-                days=(today - min(d for d, _ in flows)).days, n_flows=len(flows), src=src,
+                days=(today - INCEPTION).days, n_flows=len(flows), opening=opening, src=src,
                 detail=detail, updated=now.strftime("%H:%M:%S"))
+
+
+def compute(temp_capital=0.0, override_value=0.0, now=None):
+    """Headline since inception. Uses the trade-ledger numbers (same as the Performance page) when the ledger
+    is available, otherwise the Dhan-funds-based estimate."""
+    base = compute_funds(temp_capital, override_value, now)
+    try:
+        import ledger
+        lb = ledger.headline(temp_capital, override_value, now)
+    except Exception:
+        lb = None
+    if isinstance(lb, dict) and lb.get("status") == "ok":
+        if base.get("status") == "ok":
+            lb["funds_value"] = base["value"]
+        return lb
+    return base

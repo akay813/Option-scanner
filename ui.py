@@ -157,9 +157,10 @@ def performance_banner():
     import perf
     with st.sidebar:
         with st.expander("Performance setup"):
-            temp = st.number_input("Starting capital on inception (Rs)", 0, 1_000_000_000, 0, 10_000,
-                                   key="perf_temp_capital",
-                                   help="Used only if portfolio.csv has no rows. Save it in portfolio.csv to keep it.")
+            temp = st.number_input(f"Total account value at opening on {perf.INCEPTION.strftime('%d %b %Y')} (Rs)",
+                                   0, 1_000_000_000, 0, 10_000, key="perf_temp_capital",
+                                   help="The fixed starting value. Used only if portfolio.csv has no row for that date. "
+                                        "Save it in portfolio.csv to keep it.")
             over = st.number_input("Account value override (Rs, 0 = use Dhan)", 0, 1_000_000_000, 0, 10_000,
                                    key="perf_override",
                                    help="Use this if the Dhan-based value does not match the Dhan app.")
@@ -167,8 +168,8 @@ def performance_banner():
     since = perf.INCEPTION.strftime("%d %b %Y")
     if res["status"] == "setup":
         st.markdown(f'<div class="perf-label"><b>PORTFOLIO</b> &nbsp;since {since}</div>', unsafe_allow_html=True)
-        chips([("Add your starting capital to see live return and IRR: open 'Performance setup' in the "
-                "sidebar, or put it in portfolio.csv", "warn")])
+        chips([(f"Enter the total account value at opening on {since} to see live return and IRR: "
+                "sidebar > Performance setup, or a row in portfolio.csv", "warn")])
         return
     if res["status"] == "nofunds":
         st.markdown(f'<div class="perf-label"><b>PORTFOLIO</b> &nbsp;since {since}</div>', unsafe_allow_html=True)
@@ -184,9 +185,11 @@ def performance_banner():
         ("Absolute return", sg(res["abs_pct"], lambda v: f"{v:.2f}%") if ok(res["abs_pct"]) else "-",
          sg(res["abs_rs"], inr), tone, "big"),
         ("IRR (annualised)", sg(res["irr_pct"], lambda v: f"{v:.1f}%") if ok(res["irr_pct"]) else "-",
-         "money-weighted (XIRR)", tone, "big"),
+         (f"annualised from only {res['days']} days: treat with caution" if res["days"] < 90 else "money-weighted (XIRR)"),
+         tone, "big"),
         ("Account value", inr(res["value"]), "live, open trades marked to market", "", ""),
-        ("Net invested", inr(res["invested"]), f"{res['n_flows']} capital entries", "", ""),
+        ("Starting value", inr(res["opening"]),
+         f"fixed, opening {since}" + (f" + {res['n_flows'] - 1} later flows" if res["n_flows"] > 1 else ""), "", ""),
         ("Open P&L", inr(res["open_pnl"]), f"{res['n_pos']} open strategies",
          "good" if res["open_pnl"] > 0 else ("bad" if res["open_pnl"] < 0 else ""), ""),
     ])
@@ -369,8 +372,8 @@ def _cfg(cols):
     return {k: v for k, v in cfg.items() if k in cols}
 
 
-def _table(view, key):
-    cfg = _cfg(view.columns)
+def _table(view, key, cfg=None):
+    cfg = cfg if cfg is not None else _cfg(view.columns)
     try:
         ev = st.dataframe(view, column_config=cfg, hide_index=True, use_container_width=True,
                           on_select="rerun", selection_mode="single-row", key=key + "_tbl")
@@ -382,6 +385,38 @@ def _table(view, key):
     except AttributeError:
         rows = list((ev or {}).get("selection", {}).get("rows", []))
     return rows[0] if rows else None
+
+
+# ---------- performance charts ----------
+def equity_chart(curve):
+    d = curve.copy()
+    d["date"] = pd.to_datetime(d["date"])
+    area = alt.Chart(d).mark_area(opacity=0.22, color="#00e5ff", line={"color": "#00e5ff", "strokeWidth": 2.5}).encode(
+        x=alt.X("date:T", title=None),
+        y=alt.Y("value:Q", title="Account value (Rs)", scale=alt.Scale(zero=False)),
+        tooltip=[alt.Tooltip("date:T", title="Date"), alt.Tooltip("value:Q", format=",.0f", title="Value (Rs)"),
+                 alt.Tooltip("daily_pnl:Q", format=",.0f", title="Day P&L (Rs)")])
+    pts = alt.Chart(d).mark_point(color="#00e5ff", size=45, filled=True).encode(x="date:T", y="value:Q")
+    return alt.layer(area, pts).properties(height=300).interactive()
+
+
+def daily_bars(curve):
+    d = curve.copy()
+    d["date"] = pd.to_datetime(d["date"])
+    return alt.Chart(d).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+        x=alt.X("date:T", title=None), y=alt.Y("daily_pnl:Q", title="Profit recognised that day (Rs)"),
+        color=alt.condition("datum.daily_pnl >= 0", alt.value("#22d3a0"), alt.value("#ff4d6d")),
+        tooltip=[alt.Tooltip("date:T", title="Date"), alt.Tooltip("daily_pnl:Q", format=",.0f", title="Rs")]
+    ).properties(height=220)
+
+
+def contributor_bars(df):
+    d = df[["contributor", "pnl"]].copy()
+    return alt.Chart(d).mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4).encode(
+        y=alt.Y("contributor:N", sort="-x", title=None), x=alt.X("pnl:Q", title="P&L (Rs)"),
+        color=alt.condition("datum.pnl >= 0", alt.value("#22d3a0"), alt.value("#ff4d6d")),
+        tooltip=[alt.Tooltip("contributor:N", title=""), alt.Tooltip("pnl:Q", format=",.0f", title="P&L (Rs)")]
+    ).properties(height=max(120, 34 * len(d)))
 
 
 # ---------- trade detail ----------

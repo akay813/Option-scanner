@@ -38,7 +38,7 @@ if rows:
         subset=["underlying", "expiry", "legs"]).head(500).reset_index(drop=True)
 
 bundles = [b for b in scanner.POS_STATE["bundles"] if not b.get("error")]
-pnl = sum(b["profit_now_rs"] for b in bundles) if bundles else 0
+pnl = sum(b.get("profit_now_rs", 0) for b in bundles) if bundles else 0
 act = 0
 if bundles:
     p = dict(target_capture=60, gamma_days=2, gamma_capture=40, min_capture_redeploy=30,

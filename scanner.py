@@ -557,6 +557,21 @@ Api.get = _api_get
 HIST_CACHE = {}   # underlying -> (date, {"closes":..., "rv":...} or None), shared by all scanners
 
 
+def _ts_to_dates(ts, n):
+    """Daily candle timestamps -> dates. Tries plain epoch and Dhan's 1980-based epoch."""
+    if not ts or len(ts) != n:
+        return None
+    today = datetime.now(IST).date()
+    for off in (0, 315513000):
+        try:
+            ds = [datetime.fromtimestamp(int(t) + off, IST).date() for t in ts]
+        except Exception:
+            continue
+        if ds and ds[0].year >= 2000 and today - timedelta(days=12) <= ds[-1] <= today + timedelta(days=1):
+            return ds
+    return None
+
+
 def get_hist(api, u, errors):
     """Daily closes (~2y) and annualised realized vol; cached per day."""
     today = datetime.now(IST).date().isoformat()
@@ -570,11 +585,14 @@ def get_hist(api, u, errors):
             "securityId": str(u["sid"]), "exchangeSegment": u["seg"],
             "instrument": "INDEX" if u["kind"] == "Index" else "EQUITY",
             "expCode": 0, "oi": False, "fromDate": frm, "toDate": today})
-        closes = np.array(res["close"], dtype=float)
-        closes = closes[closes > 0]
+        closes_all = np.array(res["close"], dtype=float)
+        dates_all = _ts_to_dates(res.get("timestamp"), len(closes_all))
+        mask = closes_all > 0
+        closes = closes_all[mask]
+        dates = [d for d, m in zip(dates_all, mask) if m] if dates_all else None
         if len(closes) >= 15:
             r = np.diff(np.log(closes))[-RV_DAYS:]
-            hist = dict(closes=closes, rv=float(np.std(r, ddof=1) * math.sqrt(252)))
+            hist = dict(closes=closes, rv=float(np.std(r, ddof=1) * math.sqrt(252)), dates=dates)
         errors.pop(u["name"] + " (history)", None)
     except Exception as e:
         errors[u["name"] + " (history)"] = str(e)[:150]
@@ -831,7 +849,9 @@ def analyse_bundle(api, margin_api, under, exp, ls, chain_cache, margin_cache):
         remaining_ret_annual=(round(rem_ann, 0) if rem_ann == rem_ann else np.nan),
         short_dist_pct=(round(min(dist), 2) if dist else np.nan),
         pop_now_pct=(round(pop_now, 1) if pop_now == pop_now else np.nan),
-        is_credit=credit > 0, margin_note=merr, updated=datetime.now(IST).strftime("%H:%M:%S"))
+        is_credit=credit > 0, margin_note=merr, updated=datetime.now(IST).strftime("%H:%M:%S"),
+        legs_detail=[dict(sid=l["sid"], K=l["K"], typ=l["typ"], side=l["side"], qty=l["qty"],
+                          now=float(l["now"])) for l in ls])
 
 
 def advise(b, p, bench_day):

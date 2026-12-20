@@ -11,6 +11,7 @@ ui.performance_banner()
 
 pg = st.navigation([
     st.Page("overview_page.py", title="Overview", icon="📊", default=True),
+    st.Page("performance_page.py", title="Performance", icon="📈"),
     st.Page("scanner_page.py", title="Scanner", icon="🔎"),
     st.Page("shock_page.py", title="Post-shock", icon="⚡"),
     st.Page("exit_page.py", title="Exit advisor", icon="🚪"),
