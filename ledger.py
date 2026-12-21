@@ -23,6 +23,7 @@ import scanner
 LEDGER_STATE = {"trades": [], "updated": None, "error": "", "raw": 0, "skipped": 0,
                 "entries": [], "ledger_updated": None, "ledger_error": ""}
 LEDGER_LOOKBACK_DAYS = 180
+SETTINGS = {"same_day": False}      # True: trades are in the ledger cash on the trade date (no next-day lag)
 LOOKBACK_DAYS = 45      # fetch this far before inception so positions opened earlier can be matched
 REFRESH = 300           # seconds between trade-history refreshes
 CHARGE_KEYS = ("sebitax", "stt", "brokeragecharges", "servicetax", "exchangetransactioncharges", "stampduty")
@@ -143,7 +144,8 @@ def parse_ledger(raw):
         debit, credit, runbal = _num(n.get("debit")), _num(n.get("credit")), _num(n.get("runbal"))
         narr, desc = str(n.get("narration") or ""), str(n.get("voucherdesc") or "")
         out.append(dict(date=d.date(), narration=narr, voucherdesc=desc, debit=debit, credit=credit,
-                        runbal=runbal, flow=classify_flow(narr + " " + desc, debit, credit)))
+                        runbal=runbal, exchange=str(n.get("exchange") or ""),
+                        flow=classify_flow(narr + " " + desc, debit, credit)))
     if len(out) > 1 and out[0]["date"] > out[-1]["date"]:      # newest-first -> oldest-first
         out.reverse()
     return sorted(out, key=lambda x: x["date"])                # stable: keeps order within a day
@@ -163,6 +165,8 @@ def prev_trading_day(d):
 def settled_cutoff():
     """Trades dated before this had settled into the ledger cash balance by the opening of inception day
     (F&O premium settles next day, so the last trading day before inception is still pending)."""
+    if SETTINGS["same_day"]:
+        return perf.INCEPTION
     return prev_trading_day(perf.INCEPTION)
 
 
@@ -192,13 +196,57 @@ def cost_basis_open(trades):
     return float(sum(contract_split(ts, cutoff)["cost_basis"] for ts in by.values()))
 
 
+def balance_before(ents, d):
+    """Closing ledger balance of the last day before d. Within a day the line whose balance no other line
+    starts from is the end of the chain, so the answer does not depend on the order the API returned."""
+    before = [e for e in ents if e["date"] < d]
+    if not before:
+        return 0.0, None, []
+    day = [e for e in before if e["date"] == before[-1]["date"]]
+    if len(day) == 1:
+        return day[0]["runbal"], day[0]["date"], day
+    starts = [round(e["runbal"] - e["credit"] + e["debit"], 2) for e in day]
+    ends = [e for e in day if round(e["runbal"], 2) not in starts]
+    return (ends[0]["runbal"] if len(ends) == 1 else day[-1]["runbal"]), day[0]["date"], day
+
+
+def carried_in(trades):
+    """Option positions open at the opening of inception day, split into what the opening cash already
+    reflects (counted at cost) and what had not reached the ledger yet."""
+    by = defaultdict(list)
+    for t in sorted(trades, key=lambda x: x["dt"]):
+        if t["date"] < perf.INCEPTION:
+            by[t["sid"]].append(t)
+    cutoff = settled_cutoff()
+    rows = []
+    for sid, ts in by.items():
+        net_all = sum(t["side"] * t["qty"] for t in ts)
+        if net_all == 0:
+            continue
+        sp = contract_split(ts, cutoff)
+        t0 = ts[0]
+        rows.append(dict(contract=f"{t0['under']} {t0['expiry']} {t0['K']:g}{t0['typ']}", net_qty=net_all,
+                         last_trade=ts[-1]["date"], counted_qty=sp["net"], entry_price=round(sp["entry"], 2),
+                         cost_counted=round(sp["cost_basis"]), not_in_ledger_qty=net_all - sp["net"]))
+    return rows
+
+
+def opening_breakdown():
+    ents = LEDGER_STATE["entries"]
+    cash, day, dayents = balance_before(ents, perf.INCEPTION)
+    rows = carried_in(LEDGER_STATE["trades"])
+    cb = sum(r["cost_counted"] for r in rows)
+    lines = [e for e in ents if e["date"] < perf.INCEPTION][-8:]
+    return dict(cash=cash, cash_date=day, cost_basis=cb, opening=cash + cb, carried=rows, lines=lines,
+                settled_before=settled_cutoff(), same_day=SETTINGS["same_day"])
+
+
 def auto_account():
     """Opening value and dated top-ups/withdrawals read from the Dhan ledger (None if not available yet)."""
     if LEDGER_STATE["ledger_updated"] is None:
         return None
     ents = LEDGER_STATE["entries"]
-    before = [e for e in ents if e["date"] < perf.INCEPTION]
-    cash = before[-1]["runbal"] if before else 0.0
+    cash = balance_before(ents, perf.INCEPTION)[0]
     cb = cost_basis_open(LEDGER_STATE["trades"])
     flows = [(e["date"], e["flow"], e["narration"]) for e in ents if e["flow"] and e["date"] >= perf.INCEPTION]
     return dict(opening=cash + cb, cash=cash, cost_basis=cb, flows=flows)
@@ -456,7 +504,8 @@ def analyse(start, end, group="Underlying", temp_capital=0.0, override_value=0.0
     headline = dict(status="ok", value=v_end, opening=opening, invested=opening, abs_rs=abs_rs, abs_pct=abs_pct,
                     irr_pct=(irr * 100.0 if irr is not None else float("nan")), open_pnl=open_pnl_all,
                     n_pos=len(opens), liability=0.0, adjust=0.0, days=(today - perf.INCEPTION).days,
-                    n_flows=1 + len(flows), opening_src=rs["opening_src"], src="trade ledger", detail={},
+                    n_flows=1 + len(flows), flows_net=float(sum(a for _, a in flows)), opening_src=rs["opening_src"],
+                    src="trade ledger", detail={},
                     updated=now.strftime("%H:%M:%S"))
     ft = pd.DataFrame([dict(date=d, amount=a, kind="Top-up" if a > 0 else "Withdrawal", source=src, note=note)
                        for d, a, note, src in rs["flows"]])

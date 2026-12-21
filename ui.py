@@ -162,9 +162,14 @@ def performance_banner():
             temp = st.number_input(f"Opening value override on {perf.INCEPTION.strftime('%d %b %Y')} (Rs, 0 = automatic)",
                                    0, 1_000_000_000, 0, 10_000, key="perf_temp_capital",
                                    help="Optional. Leave 0 to use the value read from Dhan's ledger.")
+            same = st.checkbox("Trades reach the ledger cash on the trade date", False, key="perf_same_day",
+                               help="Default assumes F&O premium settles into the ledger the next day. Tick this if your "
+                                    "ledger posts trades the same day. It changes the opening value.")
             over = st.number_input("Account value override (Rs, 0 = use Dhan)", 0, 1_000_000_000, 0, 10_000,
                                    key="perf_override",
                                    help="Use this if the Dhan-based value does not match the Dhan app.")
+    import ledger
+    ledger.SETTINGS["same_day"] = bool(same)
     res = perf.compute(temp_capital=float(temp or 0), override_value=float(over or 0))
     since = perf.INCEPTION.strftime("%d %b %Y")
     if res["status"] == "setup":
@@ -189,7 +194,9 @@ def performance_banner():
         ("IRR (annualised)", sg(res["irr_pct"], lambda v: f"{v:.1f}%") if ok(res["irr_pct"]) else "-",
          (f"annualised from only {res['days']} days: treat with caution" if res["days"] < 90 else "money-weighted (XIRR)"),
          tone, "big"),
-        ("Account value", inr(res["value"]), "live, open trades marked to market", "", ""),
+        ("Account value", inr(res["value"]),
+         (f"opening {inr(res['opening'])} + top-ups {inr(res['flows_net'])} + profit {inr(res['abs_rs'])}"
+          if ok(res.get("flows_net")) else "live, open trades marked to market"), "", ""),
         ("Starting value", inr(res["opening"]),
          f"fixed, opening {since}" + (f" + {res['n_flows'] - 1} top-up/withdrawal(s)" if res["n_flows"] > 1 else ""), "", ""),
         ("Open P&L", inr(res["open_pnl"]), f"{res['n_pos']} open strategies",

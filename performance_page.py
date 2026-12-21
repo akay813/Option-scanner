@@ -143,9 +143,23 @@ else:
 
         with t_dt:
             st.markdown("**Opening value (fixed starting point)**")
-            if a and res["opening_src"].startswith("automatic"):
-                st.markdown(f"Ledger cash balance before {inc.strftime('%d %b %Y')}: **{ui.inr(a['cash'])}**, plus positions "
-                            f"carried in valued at cost: **{ui.inr(a['cost_basis'])}** = **{ui.inr(res['opening'])}**.")
+            if res["opening_src"].startswith("automatic"):
+                bd = ledger.opening_breakdown()
+                st.markdown(f"Ledger cash balance at the end of {bd['cash_date']}: **{ui.inr(bd['cash'])}**, plus positions "
+                            f"carried in valued at cost: **{ui.inr(bd['cost_basis'])}** = **{ui.inr(res['opening'])}**.")
+                st.caption("Positions are counted only if their trades had reached the ledger cash by the opening "
+                           f"(trades before {bd['settled_before']}; "
+                           + ("setting: trades reach the ledger the same day)." if bd["same_day"] else "setting: next-day settlement).")
+                           )
+                if bd["lines"]:
+                    st.markdown("Last ledger lines before inception:")
+                    st.dataframe(pd.DataFrame(bd["lines"])[["date", "exchange", "narration", "voucherdesc", "debit", "credit", "runbal"]],
+                                 hide_index=True, use_container_width=True)
+                if bd["carried"]:
+                    st.markdown("Positions open at the opening:")
+                    st.dataframe(pd.DataFrame(bd["carried"]), hide_index=True, use_container_width=True)
+                else:
+                    st.caption("No option positions were open at the opening.")
             else:
                 st.markdown(f"**{ui.inr(res['opening'])}** (source: {res['opening_src']}).")
             st.markdown("**Top-ups and withdrawals used for the IRR**")
@@ -155,6 +169,13 @@ else:
                 st.dataframe(res["flows_table"], hide_index=True, use_container_width=True)
                 st.caption("Detected from the Dhan ledger by narration (fund transfers). If one is wrong or missing, add a row to "
                            "portfolio.csv with type flow (add) or ignore (remove).")
+            with st.expander("Raw Dhan ledger lines since inception (to check what was treated as a top-up)"):
+                since = [e for e in ls["entries"] if e["date"] >= inc]
+                if since:
+                    st.dataframe(pd.DataFrame(since)[["date", "exchange", "narration", "voucherdesc", "debit", "credit", "runbal", "flow"]],
+                                 hide_index=True, use_container_width=True)
+                else:
+                    st.write("No ledger lines since inception.")
             st.markdown("**All strategies in the period**")
             if res["bundles"].empty:
                 st.write("None.")
